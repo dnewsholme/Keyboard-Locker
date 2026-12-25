@@ -436,6 +436,16 @@ fn crop_and_fit_icon(img: &image::RgbaImage, target_size: u32) -> (Vec<u8>, u32,
         (0, 0, w, h)
     };
 
+    if crop_w == w && crop_h == h {
+        let resized = image::imageops::resize(
+            img,
+            target_size,
+            target_size,
+            image::imageops::FilterType::Lanczos3,
+        );
+        return (resized.into_raw(), target_size, target_size);
+    }
+
     let cropped = image::imageops::crop_imm(img, crop_x, crop_y, crop_w, crop_h).to_image();
     let pad = (target_size as f32 * 0.05).round() as u32;
     let inner = target_size.saturating_sub(pad * 2).max(1);

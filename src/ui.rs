@@ -422,14 +422,12 @@ pub fn render_ui(
             // ── Header ──────────────────────────────────────────────
             ui.horizontal(|ui| {
                 Frame::none()
-                    .fill(Color32::from_rgb(236, 242, 248))
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::same(4.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(11.0))
                     .show(ui, |ui| {
                         ui.add(
                             egui::Image::new((app_icon.id(), Vec2::splat(48.0)))
-                                .rounding(Rounding::same(8.0)),
+                                .rounding(Rounding::same(11.0)),
                         );
                     });
 
