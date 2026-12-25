@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
-use evdev::{Device, Key};
+use evdev::{Device, Key, RelativeAxisType};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct InputDevice {
@@ -210,12 +210,61 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx
     ctx.request_repaint();
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DeviceCapabilities<'a> {
+    name: &'a str,
+    has_keyboard_keys: bool,
+    has_mouse_buttons: bool,
+    has_rel_xy: bool,
+}
+
+fn is_keyboard_device(caps: DeviceCapabilities<'_>) -> bool {
+    if !caps.has_keyboard_keys {
+        return false;
+    }
+    if caps.has_mouse_buttons || caps.has_rel_xy {
+        return false;
+    }
+    let lower = caps.name.to_ascii_lowercase();
+    if lower.contains("mouse") && !lower.contains("keyboard") && !lower.contains("kbd") {
+        return false;
+    }
+    true
+}
+
 fn scan_devices() -> Vec<InputDevice> {
     let mut devices = Vec::new();
     for (path, dev) in evdev::enumerate() {
-        if dev.supported_keys().is_some_and(|k| k.contains(Key::KEY_A)) {
-            let name = dev.name().unwrap_or("Unknown Keyboard").to_string();
-            devices.push(InputDevice { name, path });
+        let name = dev.name().unwrap_or("Unknown Keyboard");
+        let keys = dev.supported_keys();
+        let rel_axes = dev.supported_relative_axes();
+
+        let has_keyboard_keys = keys.is_some_and(|k| {
+            k.contains(Key::KEY_A)
+                && k.contains(Key::KEY_Q)
+                && k.contains(Key::KEY_Z)
+                && k.contains(Key::KEY_ENTER)
+                && k.contains(Key::KEY_SPACE)
+                && k.contains(Key::KEY_LEFTCTRL)
+        });
+        let has_mouse_buttons =
+            keys.is_some_and(|k| k.contains(Key::BTN_LEFT) || k.contains(Key::BTN_RIGHT));
+        let has_rel_xy = rel_axes.is_some_and(|r| {
+            r.contains(RelativeAxisType::REL_X) && r.contains(RelativeAxisType::REL_Y)
+        });
+
+        let caps = DeviceCapabilities {
+            name,
+            has_keyboard_keys,
+            has_mouse_buttons,
+            has_rel_xy,
+        };
+
+        if is_keyboard_device(caps) {
+            devices.push(InputDevice {
+                name: name.to_string(),
+                path,
+            });
         }
     }
     devices.sort_by(|a, b| {
@@ -558,5 +607,56 @@ mod tests {
             }
         }
         assert!(max_x - min_x + 1 >= 50);
+    }
+
+    #[test]
+    fn test_is_keyboard_device() {
+        // Standard laptop keyboard
+        assert!(is_keyboard_device(DeviceCapabilities {
+            name: "AT Translated Set 2 keyboard",
+            has_keyboard_keys: true,
+            has_mouse_buttons: false,
+            has_rel_xy: false,
+        }));
+
+        // Keyboard with media/scroll dial (no REL_X/REL_Y)
+        assert!(is_keyboard_device(DeviceCapabilities {
+            name: "DELL Technologies Keyboard",
+            has_keyboard_keys: true,
+            has_mouse_buttons: false,
+            has_rel_xy: false,
+        }));
+
+        // Gaming mouse exposing macro keys
+        assert!(!is_keyboard_device(DeviceCapabilities {
+            name: "Logitech X2 SUPERSTRIKE",
+            has_keyboard_keys: true,
+            has_mouse_buttons: true,
+            has_rel_xy: true,
+        }));
+
+        // Gaming mouse secondary macro node without pointer bits
+        assert!(!is_keyboard_device(DeviceCapabilities {
+            name: "Gaming Mouse",
+            has_keyboard_keys: true,
+            has_mouse_buttons: false,
+            has_rel_xy: false,
+        }));
+
+        // Combo dongle keyboard node without pointer bits
+        assert!(is_keyboard_device(DeviceCapabilities {
+            name: "2.4G Keyboard Mouse",
+            has_keyboard_keys: true,
+            has_mouse_buttons: false,
+            has_rel_xy: false,
+        }));
+
+        // Touchpad / non-keyboard device
+        assert!(!is_keyboard_device(DeviceCapabilities {
+            name: "Synaptics TM3394-001",
+            has_keyboard_keys: false,
+            has_mouse_buttons: true,
+            has_rel_xy: false,
+        }));
     }
 }
