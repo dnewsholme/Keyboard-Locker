@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, Context, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding,
+    Sense, Stroke, Vec2,
 };
 
 use crate::{AppState, Status, get_char_from_code, get_code_from_char, normalize_unlock_key};
@@ -113,7 +113,7 @@ fn card_frame() -> Frame {
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::same(14.0))
+        .inner_margin(Margin::same(12.0))
 }
 
 fn paint_padlock(painter: &egui::Painter, rect: Rect, locked: bool, color: Color32) {
@@ -183,7 +183,7 @@ fn paint_keyboard_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         Pos2::new(rect.left() + 1.0, rect.top() + rect.height() * 0.22),
         Pos2::new(rect.right() - 1.0, rect.bottom() - rect.height() * 0.20),
     );
-    painter.rect_stroke(body, Rounding::same(2.5), Stroke::new(1.2_f32, color));
+    painter.rect_stroke(body, Rounding::same(2.5), Stroke::new(1.4_f32, color));
 
     // Top row keycaps
     let key_y1 = body.top() + body.height() * 0.28;
@@ -211,7 +211,7 @@ fn paint_keyboard_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 fn paint_key_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let cap = rect.shrink(1.5);
-    painter.rect_stroke(cap, Rounding::same(3.0), Stroke::new(1.2_f32, color));
+    painter.rect_stroke(cap, Rounding::same(3.0), Stroke::new(1.4_f32, color));
     let inner = cap.shrink(3.2);
     painter.rect_stroke(
         inner,
@@ -240,7 +240,7 @@ fn paint_alert_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 fn draw_section_label(ui: &mut egui::Ui, label: &str, icon_kind: SectionIcon) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
         match icon_kind {
             SectionIcon::Keyboard => paint_keyboard_icon(ui.painter(), rect, TEXT_DIM),
             SectionIcon::Key => paint_key_icon(ui.painter(), rect, TEXT_DIM),
@@ -422,13 +422,13 @@ pub fn render_ui(
             // ── Header ──────────────────────────────────────────────
             ui.horizontal(|ui| {
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::same(2.0))
+                    .fill(Color32::from_rgb(236, 242, 248))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(4.0))
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Image::new((app_icon.id(), Vec2::splat(40.0)))
+                            egui::Image::new((app_icon.id(), Vec2::splat(48.0)))
                                 .rounding(Rounding::same(8.0)),
                         );
                     });
@@ -443,9 +443,12 @@ pub fn render_ui(
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("System-level evdev input lock")
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "System-level evdev lock  ·  v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
                     );
                 });
 
@@ -457,443 +460,498 @@ pub fn render_ui(
             ui.add_space(10.0);
             let (divider_rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(divider_rect, Rounding::ZERO, BORDER_SUBTLE);
-            ui.add_space(12.0);
-
-            // ── Dismissible Error Banner ────────────────────────────
-            if let Some(err) = state.error_msg.clone() {
-                Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(239, 68, 68, 100),
-                    ))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::symmetric(12.0, 9.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            paint_alert_icon(ui.painter(), icon_rect, STATUS_LOCKED_TEXT);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(err).size(12.0).color(STATUS_LOCKED_TEXT),
-                                )
-                                .wrap(true),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let dismiss = ui.add(
-                                    egui::Button::new(
-                                        RichText::new("X")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(STATUS_LOCKED_TEXT),
-                                    )
-                                    .frame(false),
-                                );
-                                if dismiss.clicked() {
-                                    state.error_msg = None;
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(10.0);
-            }
-
-            // ── Card 1: Keyboard Device ─────────────────────────────
-            card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    draw_section_label(ui, "KEYBOARD DEVICE", SectionIcon::Keyboard);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh = ui.add_enabled(
-                            is_idle,
-                            egui::Button::new(RichText::new("Refresh").size(11.5))
-                                .min_size(Vec2::new(62.0, 22.0))
-                                .rounding(Rounding::same(6.0)),
-                        );
-                        if refresh.clicked() {
-                            action = Some(UiAction::RefreshDevices);
-                        }
-                        if has_devices {
-                            let count_text = if state.devices.len() == 1 {
-                                "1 found".to_string()
-                            } else {
-                                format!("{} found", state.devices.len())
-                            };
-                            ui.label(RichText::new(count_text).size(11.0).color(TEXT_DIM));
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                if state.devices.is_empty() {
-                    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-                    let cmd = format!("sudo usermod -aG input {user}");
-                    let recently_copied = copied_at
-                        .map(|t| t.elapsed() < COPIED_TOAST_DURATION)
-                        .unwrap_or(false);
-
-                    Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 18))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 75),
-                        ))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::same(10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (icon_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                paint_alert_icon(ui.painter(), icon_rect, STATUS_WARN_TEXT);
-                                ui.label(
-                                    RichText::new("No keyboards detected")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(STATUS_WARN_TEXT),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Add your user to the 'input' group and reboot so Keyboard Locker can read /dev/input.",
-                                    )
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                )
-                                .wrap(true),
-                            );
-                            ui.add_space(8.0);
-                            Frame::none()
-                                .fill(BG_INSET)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(Rounding::same(6.0))
-                                .inner_margin(Margin::symmetric(8.0, 5.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&cmd)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let btn_label = if recently_copied {
-                                                    RichText::new("Copied!")
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(STATUS_READY)
-                                                } else {
-                                                    RichText::new("Copy")
-                                                        .size(11.0)
-                                                        .color(TEXT_PRIMARY)
-                                                };
-                                                let copy_btn = ui.add(
-                                                    egui::Button::new(btn_label)
-                                                        .min_size(Vec2::new(50.0, 22.0))
-                                                        .rounding(Rounding::same(5.0)),
-                                                );
-                                                if copy_btn.clicked() {
-                                                    ui.output_mut(|o| o.copied_text = cmd.clone());
-                                                    action = Some(UiAction::CopiedCommand);
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                        });
-                } else {
-                    let devices = state.devices.clone();
-                    let selected_device = devices
-                        .iter()
-                        .find(|d| Some(&d.path) == state.selected_device.as_ref());
-                    let selected_text = selected_device
-                        .map(|d| d.name.as_str())
-                        .unwrap_or("Select a keyboard")
-                        .to_string();
-                    let selected_path = selected_device.map(|d| d.path.display().to_string());
-
-                    ui.add_enabled_ui(is_idle, |ui| {
-                        egui::ComboBox::from_id_source("device_selector")
-                            .selected_text(selected_text)
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                for dev in &devices {
-                                    let entry = format!("{}  —  {}", dev.name, dev.path.display());
-                                    ui.selectable_value(
-                                        &mut state.selected_device,
-                                        Some(dev.path.clone()),
-                                        entry,
-                                    );
-                                }
-                            });
-                    });
-
-                    if let Some(path) = selected_path {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Device path: {path}"))
-                                .size(11.0)
-                                .monospace()
-                                .color(TEXT_DIM),
-                        );
-                    }
-                }
-            });
-
+            ui.painter()
+                .rect_filled(divider_rect, Rounding::ZERO, BORDER_SUBTLE);
             ui.add_space(10.0);
 
-            // ── Card 2: Unlock Shortcut ─────────────────────────────
-            let active_key = get_char_from_code(state.unlock_key_code);
-            card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    draw_section_label(ui, "UNLOCK SHORTCUT", SectionIcon::Key);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Left or Right Ctrl")
-                                .size(11.0)
-                                .color(TEXT_DIM),
-                        );
-                    });
-                });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // ── Dismissible Error Banner ────────────────────────
+                    if let Some(err) = state.error_msg.clone() {
+                        Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 100),
+                            ))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(12.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    paint_alert_icon(ui.painter(), icon_rect, STATUS_LOCKED_TEXT);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err)
+                                                .size(12.0)
+                                                .color(STATUS_LOCKED_TEXT),
+                                        )
+                                        .wrap(true),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let dismiss = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("X")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(STATUS_LOCKED_TEXT),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if dismiss.clicked() {
+                                            state.error_msg = None;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
 
-                ui.add_space(8.0);
+                    if is_idle {
+                        // ── Card 1: Keyboard Device ─────────────────────
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                draw_section_label(ui, "KEYBOARD DEVICE", SectionIcon::Keyboard);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let refresh = ui.add(
+                                        egui::Button::new(RichText::new("Refresh").size(11.5))
+                                            .min_size(Vec2::new(62.0, 22.0))
+                                            .rounding(Rounding::same(6.0)),
+                                    );
+                                    if refresh.clicked() {
+                                        action = Some(UiAction::RefreshDevices);
+                                    }
+                                    if has_devices {
+                                        let count_text = if state.devices.len() == 1 {
+                                            "1 found".to_string()
+                                        } else {
+                                            format!("{} found", state.devices.len())
+                                        };
+                                        ui.label(
+                                            RichText::new(count_text).size(11.0).color(TEXT_DIM),
+                                        );
+                                    }
+                                });
+                            });
 
-                ui.add_enabled_ui(is_idle, |ui| {
-                    ui.horizontal(|ui| {
-                        draw_keycap(ui, "Ctrl");
-                        ui.label(RichText::new("+").size(14.0).strong().color(TEXT_MUTED));
+                            ui.add_space(8.0);
 
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut state.unlock_key_name)
-                                .char_limit(1)
-                                .desired_width(42.0)
-                                .horizontal_align(Align::Center)
-                                .margin(Vec2::new(6.0, 5.0))
-                                .font(FontId::new(15.0, egui::FontFamily::Monospace)),
-                        );
+                            if state.devices.is_empty() {
+                                let user =
+                                    std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+                                let cmd = format!("sudo usermod -aG input {user}");
+                                let recently_copied = copied_at
+                                    .map(|t| t.elapsed() < COPIED_TOAST_DURATION)
+                                    .unwrap_or(false);
 
-                        if response.changed() {
-                            if let Some((normalized, code)) =
-                                normalize_unlock_key(&state.unlock_key_name)
-                            {
-                                state.unlock_key_name = normalized;
-                                state.unlock_key_code = code;
+                                Frame::none()
+                                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 18))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 75),
+                                    ))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::same(10.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(16.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_alert_icon(
+                                                ui.painter(),
+                                                icon_rect,
+                                                STATUS_WARN_TEXT,
+                                            );
+                                            ui.label(
+                                                RichText::new("No keyboards detected")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(STATUS_WARN_TEXT),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Add your user to the 'input' group and reboot so Keyboard Locker can read /dev/input.",
+                                                )
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                            )
+                                            .wrap(true),
+                                        );
+                                        ui.add_space(8.0);
+                                        Frame::none()
+                                            .fill(BG_INSET)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(Rounding::same(6.0))
+                                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&cmd)
+                                                            .size(11.0)
+                                                            .monospace()
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let btn_label = if recently_copied {
+                                                                RichText::new("Copied!")
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(STATUS_READY)
+                                                            } else {
+                                                                RichText::new("Copy")
+                                                                    .size(11.0)
+                                                                    .color(TEXT_PRIMARY)
+                                                            };
+                                                            let copy_btn = ui.add(
+                                                                egui::Button::new(btn_label)
+                                                                    .min_size(Vec2::new(50.0, 22.0))
+                                                                    .rounding(Rounding::same(5.0)),
+                                                            );
+                                                            if copy_btn.clicked() {
+                                                                ui.output_mut(|o| {
+                                                                    o.copied_text = cmd.clone();
+                                                                });
+                                                                action =
+                                                                    Some(UiAction::CopiedCommand);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                    });
                             } else {
-                                state.unlock_key_name.clear();
-                            }
-                        } else if response.lost_focus() && state.unlock_key_name.is_empty() {
-                            state.unlock_key_name = active_key.to_string();
-                        }
+                                let devices = state.devices.clone();
+                                let selected_device = devices
+                                    .iter()
+                                    .find(|d| Some(&d.path) == state.selected_device.as_ref());
+                                let selected_text = selected_device
+                                    .map(|d| d.name.as_str())
+                                    .unwrap_or("Select a keyboard")
+                                    .to_string();
+                                let selected_path =
+                                    selected_device.map(|d| d.path.display().to_string());
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for preset in PRESET_KEYS.iter().rev() {
-                                let selected = active_key == *preset;
-                                let fill = if selected {
-                                    Color32::from_rgba_unmultiplied(14, 165, 233, 45)
-                                } else {
-                                    BG_INSET
-                                };
-                                let stroke = if selected {
-                                    Stroke::new(1.0_f32, ACCENT_PRIMARY)
-                                } else {
-                                    Stroke::new(1.0_f32, BORDER_SUBTLE)
-                                };
-                                let text_color = if selected {
-                                    Color32::from_rgb(125, 211, 252)
-                                } else {
-                                    TEXT_MUTED
-                                };
-                                let btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(preset.to_string())
-                                            .size(11.5)
-                                            .strong()
+                                egui::ComboBox::from_id_source("device_selector")
+                                    .selected_text(selected_text)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for dev in &devices {
+                                            let entry =
+                                                format!("{}  —  {}", dev.name, dev.path.display());
+                                            ui.selectable_value(
+                                                &mut state.selected_device,
+                                                Some(dev.path.clone()),
+                                                entry,
+                                            );
+                                        }
+                                    });
+
+                                if let Some(path) = selected_path {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!("Device path: {path}"))
+                                            .size(11.0)
                                             .monospace()
-                                            .color(text_color),
-                                    )
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .min_size(Vec2::new(28.0, 26.0))
-                                    .rounding(Rounding::same(6.0)),
-                                );
-                                if btn.clicked() {
-                                    state.unlock_key_name = preset.to_string();
-                                    state.unlock_key_code = get_code_from_char(*preset);
+                                            .color(TEXT_DIM),
+                                    );
                                 }
                             }
                         });
-                    });
-                });
 
-                ui.add_space(6.0);
-                let active_key_display = get_char_from_code(state.unlock_key_code);
-                ui.label(
-                    RichText::new(format!(
-                        "Press Ctrl + {active_key_display} anytime to release the keyboard."
-                    ))
-                    .size(11.5)
-                    .color(TEXT_DIM),
-                );
-            });
+                        ui.add_space(10.0);
 
-            ui.add_space(12.0);
-
-            // ── Card 3: Hero Lock / Active Lock Panel ───────────────
-            if is_idle {
-                let can_lock = state.selected_device.is_some();
-                let lock_resp = draw_action_button(
-                    ui,
-                    "Lock Keyboard",
-                    true,
-                    can_lock,
-                    48.0,
-                    ACCENT_PRIMARY,
-                    ACCENT_PRIMARY_HOVER,
-                );
-                if lock_resp.clicked()
-                    && can_lock
-                    && let Some(path) = state.selected_device.clone()
-                {
-                    action = Some(UiAction::Lock(path));
-                }
-
-                ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Mouse clicks remain active — unlock via shortcut or button.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_DIM),
-                    );
-                });
-            } else {
-                let locked_device_name = state
-                    .devices
-                    .iter()
-                    .find(|d| Some(&d.path) == state.selected_device.as_ref())
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("Selected keyboard")
-                    .to_string();
-                let elapsed_secs = state
-                    .locked_since
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                let elapsed_text = format_elapsed(elapsed_secs);
-                let blocked_text = state.blocked_key_count.to_string();
-                let active_key_str = get_char_from_code(state.unlock_key_code).to_string();
-
-                Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(239, 68, 68, 105),
-                    ))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::same(16.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-
-                        // Header row with soft crimson padlock badge
-                        ui.horizontal(|ui| {
-                            let (badge_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                badge_rect.center(),
-                                18.0,
-                                Color32::from_rgba_unmultiplied(239, 68, 68, 42),
-                            );
-                            let icon_rect = Rect::from_center_size(
-                                badge_rect.center(),
-                                Vec2::splat(18.0),
-                            );
-                            paint_padlock(ui.painter(), icon_rect, true, STATUS_LOCKED_TEXT);
-
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(
-                                    RichText::new("Keyboard Locked")
-                                        .size(16.0)
-                                        .strong()
-                                        .color(STATUS_LOCKED_TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(locked_device_name)
-                                        .size(12.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-                        });
-
-                        ui.add_space(12.0);
-
-                        // Side-by-side stat tiles
-                        let tile_gap = 8.0;
-                        let tile_width = (ui.available_width() - tile_gap) * 0.5;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = tile_gap;
-                            draw_stat_tile(ui, tile_width, "DURATION", &elapsed_text);
-                            draw_stat_tile(ui, tile_width, "KEYS BLOCKED", &blocked_text);
-                        });
-
-                        ui.add_space(12.0);
-
-                        // Centered shortcut reminder
-                        ui.vertical_centered(|ui| {
+                        // ── Card 2: Unlock Shortcut ─────────────────────
+                        let active_key = get_char_from_code(state.unlock_key_code);
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                // Rough centering using allocate_ui_with_layout
-                                let approx_w = 190.0;
-                                let pad = ((ui.available_width() - approx_w) * 0.5).max(0.0);
-                                ui.add_space(pad);
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new("Press").size(12.0).color(TEXT_MUTED));
-                                draw_keycap(ui, "Ctrl");
-                                ui.label(RichText::new("+").size(12.0).color(TEXT_MUTED));
-                                draw_keycap(ui, &active_key_str);
-                                ui.label(RichText::new("to unlock").size(12.0).color(TEXT_MUTED));
+                                draw_section_label(ui, "UNLOCK SHORTCUT", SectionIcon::Key);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Left or Right Ctrl")
+                                            .size(11.0)
+                                            .color(TEXT_DIM),
+                                    );
+                                });
                             });
+
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                draw_keycap(ui, "Ctrl");
+                                ui.label(
+                                    RichText::new("+").size(14.0).strong().color(TEXT_MUTED),
+                                );
+
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut state.unlock_key_name)
+                                        .char_limit(1)
+                                        .desired_width(42.0)
+                                        .horizontal_align(Align::Center)
+                                        .margin(Vec2::new(6.0, 5.0))
+                                        .font(FontId::new(15.0, egui::FontFamily::Monospace)),
+                                );
+
+                                if response.changed() {
+                                    if let Some((normalized, code)) =
+                                        normalize_unlock_key(&state.unlock_key_name)
+                                    {
+                                        state.unlock_key_name = normalized;
+                                        state.unlock_key_code = code;
+                                    } else {
+                                        state.unlock_key_name.clear();
+                                    }
+                                } else if response.lost_focus() && state.unlock_key_name.is_empty()
+                                {
+                                    state.unlock_key_name = active_key.to_string();
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for preset in PRESET_KEYS.iter().rev() {
+                                        let selected = active_key == *preset;
+                                        let fill = if selected {
+                                            Color32::from_rgba_unmultiplied(14, 165, 233, 45)
+                                        } else {
+                                            BG_INSET
+                                        };
+                                        let stroke = if selected {
+                                            Stroke::new(1.0_f32, ACCENT_PRIMARY)
+                                        } else {
+                                            Stroke::new(1.0_f32, BORDER_SUBTLE)
+                                        };
+                                        let text_color = if selected {
+                                            Color32::from_rgb(125, 211, 252)
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(preset.to_string())
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(text_color),
+                                            )
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .min_size(Vec2::new(28.0, 26.0))
+                                            .rounding(Rounding::same(6.0)),
+                                        );
+                                        if btn.clicked() {
+                                            state.unlock_key_name = preset.to_string();
+                                            state.unlock_key_code = get_code_from_char(*preset);
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            let active_key_display = get_char_from_code(state.unlock_key_code);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Press Ctrl + {active_key_display} anytime to release the keyboard."
+                                ))
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                            );
                         });
 
                         ui.add_space(12.0);
 
-                        let unlock_resp = draw_action_button(
+                        // ── Idle Primary Action ─────────────────────────
+                        let can_lock = state.selected_device.is_some();
+                        let lock_resp = draw_action_button(
                             ui,
-                            "Unlock Keyboard",
-                            false,
+                            "Lock Keyboard",
                             true,
-                            44.0,
-                            STATUS_LOCKED_BTN,
-                            STATUS_LOCKED_BTN_HOVER,
+                            can_lock,
+                            46.0,
+                            ACCENT_PRIMARY,
+                            ACCENT_PRIMARY_HOVER,
                         );
-                        if unlock_resp.clicked() {
-                            action = Some(UiAction::Unlock);
+                        if lock_resp.clicked()
+                            && can_lock
+                            && let Some(path) = state.selected_device.clone()
+                        {
+                            action = Some(UiAction::Lock(path));
                         }
-                    });
-            }
 
-            // Subtle footer line showing keyboard shortcut status
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                let version_text = format!("v{}", env!("CARGO_PKG_VERSION"));
-                ui.painter().text(
-                    Pos2::new(
-                        ui.max_rect().right() - 2.0,
-                        ui.max_rect().bottom() - 2.0,
-                    ),
-                    Align2::RIGHT_BOTTOM,
-                    version_text,
-                    FontId::new(10.0, egui::FontFamily::Monospace),
-                    TEXT_DIM,
-                );
-            });
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Mouse clicks remain active — unlock via shortcut or button.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                            );
+                        });
+                    } else {
+                        // ── Focused Locked View ─────────────────────────
+                        let selected_device = state
+                            .devices
+                            .iter()
+                            .find(|d| Some(&d.path) == state.selected_device.as_ref());
+                        let locked_device_name = selected_device
+                            .map(|d| d.name.as_str())
+                            .unwrap_or("Selected keyboard")
+                            .to_string();
+                        let locked_device_path = selected_device
+                            .map(|d| d.path.display().to_string())
+                            .or_else(|| {
+                                state
+                                    .selected_device
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                            });
+                        let elapsed_secs = state
+                            .locked_since
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        let elapsed_text = format_elapsed(elapsed_secs);
+                        let blocked_text = state.blocked_key_count.to_string();
+                        let active_key_str = get_char_from_code(state.unlock_key_code).to_string();
+
+                        Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 105),
+                            ))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::same(16.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+
+                                // Header row with soft crimson padlock badge
+                                ui.horizontal(|ui| {
+                                    let (badge_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        badge_rect.center(),
+                                        20.0,
+                                        Color32::from_rgba_unmultiplied(239, 68, 68, 42),
+                                    );
+                                    let icon_rect = Rect::from_center_size(
+                                        badge_rect.center(),
+                                        Vec2::splat(20.0),
+                                    );
+                                    paint_padlock(
+                                        ui.painter(),
+                                        icon_rect,
+                                        true,
+                                        STATUS_LOCKED_TEXT,
+                                    );
+
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(
+                                            RichText::new("Keyboard Locked")
+                                                .size(17.0)
+                                                .strong()
+                                                .color(STATUS_LOCKED_TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(locked_device_name)
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        if let Some(path) = locked_device_path {
+                                            ui.label(
+                                                RichText::new(path)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(14.0);
+
+                                // Side-by-side stat tiles
+                                let tile_gap = 8.0;
+                                let tile_width = (ui.available_width() - tile_gap) * 0.5;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = tile_gap;
+                                    draw_stat_tile(ui, tile_width, "DURATION", &elapsed_text);
+                                    draw_stat_tile(ui, tile_width, "KEYS BLOCKED", &blocked_text);
+                                });
+
+                                ui.add_space(14.0);
+
+                                // Centered shortcut reminder inside an inset pill
+                                Frame::none()
+                                    .fill(BG_INSET)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.columns(1, |cols| {
+                                            cols[0].vertical_centered(|ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(ui.available_width(), 24.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        let content_w = 186.0;
+                                                        let pad =
+                                                            ((ui.available_width() - content_w)
+                                                                * 0.5)
+                                                                .max(0.0);
+                                                        ui.add_space(pad);
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        ui.label(
+                                                            RichText::new("Press")
+                                                                .size(12.0)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        draw_keycap(ui, "Ctrl");
+                                                        ui.label(
+                                                            RichText::new("+")
+                                                                .size(12.0)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        draw_keycap(ui, &active_key_str);
+                                                        ui.label(
+                                                            RichText::new("to unlock")
+                                                                .size(12.0)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    });
+
+                                ui.add_space(14.0);
+
+                                let unlock_resp = draw_action_button(
+                                    ui,
+                                    "Unlock Keyboard",
+                                    false,
+                                    true,
+                                    46.0,
+                                    STATUS_LOCKED_BTN,
+                                    STATUS_LOCKED_BTN_HOVER,
+                                );
+                                if unlock_resp.clicked() {
+                                    action = Some(UiAction::Unlock);
+                                }
+                            });
+                    }
+                });
         });
 
     action

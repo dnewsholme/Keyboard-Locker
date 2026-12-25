@@ -365,13 +365,57 @@ pub fn normalize_unlock_key(input: &str) -> Option<(String, u16)> {
     Some((upper.to_string(), get_code_from_char(upper)))
 }
 
+fn crop_and_fit_icon(img: &image::RgbaImage, target_size: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if pixel[3] > 16 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+
+    let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
+        (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+    } else {
+        (0, 0, w, h)
+    };
+
+    let cropped = image::imageops::crop_imm(img, crop_x, crop_y, crop_w, crop_h).to_image();
+    let pad = (target_size as f32 * 0.05).round() as u32;
+    let inner = target_size.saturating_sub(pad * 2).max(1);
+
+    let scale = (inner as f32 / crop_w as f32).min(inner as f32 / crop_h as f32);
+    let scaled_w = ((crop_w as f32 * scale).round() as u32).clamp(1, inner);
+    let scaled_h = ((crop_h as f32 * scale).round() as u32).clamp(1, inner);
+
+    let resized = image::imageops::resize(
+        &cropped,
+        scaled_w,
+        scaled_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+
+    let mut canvas = image::RgbaImage::new(target_size, target_size);
+    let offset_x = ((target_size - scaled_w) / 2) as i64;
+    let offset_y = ((target_size - scaled_h) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
+
+    (canvas.into_raw(), target_size, target_size)
+}
+
 fn load_icon_rgba() -> (Vec<u8>, u32, u32) {
     let icon = include_bytes!("icon.png");
     let image = image::load_from_memory(icon)
         .expect("Failed to open icon path")
         .into_rgba8();
-    let (width, height) = image.dimensions();
-    (image.into_raw(), width, height)
+    crop_and_fit_icon(&image, 128)
 }
 
 fn load_icon() -> egui::IconData {
@@ -393,8 +437,8 @@ fn load_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([430.0, 520.0])
-            .with_min_inner_size([380.0, 460.0])
+            .with_inner_size([440.0, 440.0])
+            .with_min_inner_size([380.0, 390.0])
             .with_resizable(true)
             .with_icon(load_icon()),
         ..Default::default()
@@ -487,5 +531,32 @@ mod tests {
         // Clears selection when list empties
         assert!(sync_selected_device(&mut state, Vec::new()));
         assert_eq!(state.selected_device, None);
+    }
+
+    #[test]
+    fn test_crop_and_fit_icon() {
+        let mut img = image::RgbaImage::new(100, 100);
+        for y in 40..60 {
+            for x in 30..70 {
+                img.put_pixel(x, y, image::Rgba([220, 80, 40, 255]));
+            }
+        }
+
+        let (rgba, w, h) = crop_and_fit_icon(&img, 64);
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let out = image::RgbaImage::from_raw(w, h, rgba).expect("valid rgba buffer");
+        assert!(out.get_pixel(32, 32)[3] > 200);
+
+        let mut min_x = w;
+        let mut max_x = 0u32;
+        for (x, _y, p) in out.enumerate_pixels() {
+            if p[3] > 128 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+        assert!(max_x - min_x + 1 >= 50);
     }
 }
