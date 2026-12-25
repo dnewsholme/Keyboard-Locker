@@ -1,86 +1,135 @@
-use eframe::egui;
-use evdev::{Device, Key};
+mod ui;
+
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use crossbeam_channel::{unbounded, Sender, Receiver};
-use std::path::PathBuf;
-use std::os::unix::io::AsRawFd;
+use std::time::{Duration, Instant};
 
-#[derive(PartialEq, Clone)]
-struct AppState {
-    status: Status,
-    unlock_key_code: u16, // The raw evdev code (Default 16 = KEY_Q)
-    unlock_key_name: String,
-    devices: Vec<(String, PathBuf)>,
-    selected_device: Option<PathBuf>,
-    error_msg: Option<String>,
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use eframe::egui;
+use evdev::{Device, Key};
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct InputDevice {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 #[derive(PartialEq, Clone)]
-enum Status { Idle, Locked }
+pub struct AppState {
+    pub status: Status,
+    pub unlock_key_code: u16, // The raw evdev code (Default 16 = KEY_Q)
+    pub unlock_key_name: String,
+    pub devices: Vec<InputDevice>,
+    pub selected_device: Option<PathBuf>,
+    pub error_msg: Option<String>,
+    pub locked_since: Option<Instant>,
+    pub blocked_key_count: u64,
+}
+
+#[derive(PartialEq, Eq, Clone)]
+pub enum Status {
+    Idle,
+    Locked,
+}
 
 struct KeyLockApp {
     state: Arc<Mutex<AppState>>,
     unlock_tx: Option<Sender<()>>,
+    app_icon: egui::TextureHandle,
+    copied_at: Option<Instant>,
 }
 
 impl KeyLockApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let state = Arc::new(Mutex::new(AppState {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        ui::configure_style(&cc.egui_ctx);
+
+        let app_icon = load_icon_texture(&cc.egui_ctx);
+
+        let initial_devices = scan_devices();
+        let mut initial_state = AppState {
             status: Status::Idle,
             unlock_key_code: 16, // KEY_Q
             unlock_key_name: "Q".to_string(),
             devices: Vec::new(),
             selected_device: None,
             error_msg: None,
-        }));
+            locked_since: None,
+            blocked_key_count: 0,
+        };
+        sync_selected_device(&mut initial_state, initial_devices);
 
+        let state = Arc::new(Mutex::new(initial_state));
         let thread_state = Arc::clone(&state);
+        let thread_ctx = cc.egui_ctx.clone();
 
         thread::spawn(move || {
             loop {
+                thread::sleep(Duration::from_secs(2));
                 let devices = scan_devices();
-                {
+                let changed = {
                     let mut s = thread_state.lock().unwrap();
-                    s.devices = devices;
-                    
-                    // Auto-select the first device if none is selected
-                    if s.selected_device.is_none() {
-                        if let Some(first) = s.devices.first() {
-                            s.selected_device = Some(first.1.clone());
-                        }
-                    }
-                    
-                    // If selected device is no longer present, deselect it
-                    if let Some(selected) = &s.selected_device {
-                        if !s.devices.iter().any(|(_, p)| p == selected) {
-                            s.selected_device = None;
-                        }
-                    }
+                    sync_selected_device(&mut s, devices)
+                };
+                if changed {
+                    thread_ctx.request_repaint();
                 }
-                thread::sleep(std::time::Duration::from_secs(2));
             }
         });
 
-        Self { state, unlock_tx: None }
+        Self {
+            state,
+            unlock_tx: None,
+            app_icon,
+            copied_at: None,
+        }
     }
 }
 
-fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>) {
+pub fn sync_selected_device(state: &mut AppState, devices: Vec<InputDevice>) -> bool {
+    let devices_changed = state.devices != devices;
+    state.devices = devices;
+
+    let prev_selected = state.selected_device.clone();
+    let still_present = state
+        .selected_device
+        .as_ref()
+        .is_some_and(|sel| state.devices.iter().any(|d| &d.path == sel));
+
+    if !still_present {
+        state.selected_device = state.devices.first().map(|d| d.path.clone());
+    }
+
+    devices_changed || prev_selected != state.selected_device
+}
+
+fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx: egui::Context) {
     let mut device = match Device::open(&path) {
         Ok(d) => d,
         Err(e) => {
-            state.lock().unwrap().error_msg = Some(format!("Failed to open device: {}", e));
+            let mut s = state.lock().unwrap();
+            s.error_msg = Some(format!("Failed to open device: {e}"));
+            s.status = Status::Idle;
+            s.locked_since = None;
+            drop(s);
+            ctx.request_repaint();
             return;
         }
     };
 
-    println!("Attempting to grab device: {}", device.name().unwrap_or("Unknown"));
+    println!(
+        "Attempting to grab device: {}",
+        device.name().unwrap_or("Unknown")
+    );
     if let Err(e) = device.grab() {
-        eprintln!("Failed to grab device: {}", e);
+        eprintln!("Failed to grab device: {e}");
         let mut s = state.lock().unwrap();
-        s.error_msg = Some(format!("Lock failed: {}", e));
+        s.error_msg = Some(format!("Lock failed: {e}"));
         s.status = Status::Idle;
+        s.locked_since = None;
+        drop(s);
+        ctx.request_repaint();
         return;
     }
     println!("Device grabbed successfully");
@@ -88,6 +137,7 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>) {
     // Set non-blocking to allow polling rx and device
     set_nonblocking(device.as_raw_fd());
 
+    let target_code = state.lock().unwrap().unlock_key_code;
     let mut ctrl_pressed = false;
 
     loop {
@@ -97,56 +147,83 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>) {
         }
 
         let mut should_unlock = false;
+        let mut blocked_in_batch: u64 = 0;
 
         match device.fetch_events() {
             Ok(events) => {
                 for event in events {
                     if let evdev::InputEventKind::Key(key) = event.kind() {
                         let is_down = event.value() != 0;
-                        let current_target = state.lock().unwrap().unlock_key_code;
 
                         if key == Key::KEY_LEFTCTRL || key == Key::KEY_RIGHTCTRL {
                             ctrl_pressed = is_down;
                         }
 
-                        if key.code() == current_target && is_down && ctrl_pressed {
+                        if key.code() == target_code && is_down && ctrl_pressed {
                             should_unlock = true;
                             break;
                         }
+
+                        // Count fresh key presses (value == 1), ignoring repeats (2) and releases (0)
+                        if event.value() == 1 {
+                            blocked_in_batch += 1;
+                        }
                     }
                 }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {},
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
-                eprintln!("Error reading events: {}", e);
+                eprintln!("Error reading events: {e}");
                 let mut s = state.lock().unwrap();
-                s.error_msg = Some(format!("Device disconnected: {}", e));
+                s.error_msg = Some(format!("Device disconnected: {e}"));
                 s.status = Status::Idle;
+                s.locked_since = None;
+                drop(s);
+                ctx.request_repaint();
                 return;
-            },
+            }
+        }
+
+        if blocked_in_batch > 0 && !should_unlock {
+            state.lock().unwrap().blocked_key_count += blocked_in_batch;
+            ctx.request_repaint();
         }
 
         if should_unlock {
             let _ = device.ungrab();
-            state.lock().unwrap().status = Status::Idle;
+            let mut s = state.lock().unwrap();
+            s.status = Status::Idle;
+            s.locked_since = None;
+            drop(s);
+            ctx.request_repaint();
             return;
         }
 
-        thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 
     let _ = device.ungrab();
-    state.lock().unwrap().status = Status::Idle;
+    let mut s = state.lock().unwrap();
+    s.status = Status::Idle;
+    s.locked_since = None;
+    drop(s);
+    ctx.request_repaint();
 }
 
-fn scan_devices() -> Vec<(String, PathBuf)> {
+fn scan_devices() -> Vec<InputDevice> {
     let mut devices = Vec::new();
     for (path, dev) in evdev::enumerate() {
-        if dev.supported_keys().map_or(false, |k| k.contains(Key::KEY_A)) {
-            let name = format!("{} ({})", dev.name().unwrap_or("Unknown"), path.display());
-            devices.push((name, path));
+        if dev.supported_keys().is_some_and(|k| k.contains(Key::KEY_A)) {
+            let name = dev.name().unwrap_or("Unknown Keyboard").to_string();
+            devices.push(InputDevice { name, path });
         }
     }
+    devices.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
     devices
 }
 
@@ -159,128 +236,256 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) {
 
 impl eframe::App for KeyLockApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut state = self.state.lock().unwrap();
-        
-        // Clean up unlock channel if worker finished on its own
-        if state.status == Status::Idle && self.unlock_tx.is_some() {
-            self.unlock_tx = None;
-        }
+        let action = {
+            let mut state = self.state.lock().unwrap();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Keyboard Locker");
-            ui.add_space(8.0);
-
-            if let Some(err) = &state.error_msg {
-                ui.colored_label(egui::Color32::RED, err);
+            // Clean up unlock channel if worker finished on its own
+            if state.status == Status::Idle && self.unlock_tx.is_some() {
+                self.unlock_tx = None;
             }
 
-            if state.devices.is_empty() {
-                ui.add_space(10.0);
-                ui.colored_label(egui::Color32::YELLOW, "⚠ No keyboards detected!");
-                ui.label("Ensure you are in the 'input' group and have REBOOTED.");
-                ui.monospace(format!("sudo usermod -aG input {}", std::env::var("USER").unwrap_or("user".into())));
-            } else {
-                ui.label("Select Keyboard to Lock:");
-                let devices = state.devices.clone();
-                let selected_text = devices.iter()
-                    .find(|(_, p)| Some(p) == state.selected_device.as_ref())
-                    .map(|(n, _)| n.as_str())
-                    .unwrap_or("Select Device")
-                    .to_string();
+            ui::render_ui(ctx, &mut state, &self.app_icon, self.copied_at)
+        };
 
-                egui::ComboBox::from_id_source("device_selector")
-                    .selected_text(selected_text)
-                    .width(250.0)
-                    .show_ui(ui, |ui| {
-                        for (name, path) in &devices {
-                            ui.selectable_value(&mut state.selected_device, Some(path.clone()), name);
-                        }
-                    });
-            }
-
-            ui.group(|ui| {
-                ui.label("Configuration");
-                ui.horizontal(|ui| {
-                    ui.label("Unlock Key: CTRL +");
-                    let response = ui.add(egui::TextEdit::singleline(&mut state.unlock_key_name).char_limit(1));
-                    
-                    if response.changed() {
-                        state.unlock_key_name = state.unlock_key_name.to_uppercase();
-                        // Map character to evdev Key Code (Basic mapping A-Z)
-                        if let Some(c) = state.unlock_key_name.chars().next() {
-                            state.unlock_key_code = match c {
-                                'A'..='Z' => get_code_from_char(c),
-                                _ => 16, // Default to Q
-                            };
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(20.0);
-
-            if state.status == Status::Idle {
-                if ui.add_enabled(state.selected_device.is_some(), egui::Button::new("🔒 LOCK NOW")).clicked() {
-                    if let Some(path) = state.selected_device.clone() {
+        if let Some(action) = action {
+            match action {
+                ui::UiAction::RefreshDevices => {
+                    let devices = scan_devices();
+                    let mut state = self.state.lock().unwrap();
+                    sync_selected_device(&mut state, devices);
+                }
+                ui::UiAction::Lock(path) => {
+                    {
+                        let mut state = self.state.lock().unwrap();
                         state.status = Status::Locked;
                         state.error_msg = None;
-                        
-                        let (tx, rx) = unbounded::<()>();
-                        self.unlock_tx = Some(tx);
-                        
-                        let thread_state = self.state.clone();
-                        thread::spawn(move || lock_worker(path, rx, thread_state));
+                        state.locked_since = Some(Instant::now());
+                        state.blocked_key_count = 0;
                     }
+
+                    let (tx, rx) = unbounded::<()>();
+                    self.unlock_tx = Some(tx);
+
+                    let thread_state = Arc::clone(&self.state);
+                    let thread_ctx = ctx.clone();
+                    thread::spawn(move || lock_worker(path, rx, thread_state, thread_ctx));
                 }
-            } else {
-                ui.colored_label(egui::Color32::RED, "!!! KEYBOARD LOCKED !!!");
-                ui.label(format!("Press CTRL + {} to unlock", state.unlock_key_name));
-                if ui.button("🔓 CLICK TO UNLOCK").clicked() {
+                ui::UiAction::Unlock => {
                     if let Some(tx) = &self.unlock_tx {
                         let _ = tx.send(());
                     }
                 }
+                ui::UiAction::CopiedCommand => {
+                    self.copied_at = Some(Instant::now());
+                }
             }
-        });
-        
-        // Ensure UI stays responsive while locked
-        ctx.request_repaint();
+        }
+
+        // Only repaint periodically when locked (live timer / pulsing badge)
+        // or while the "Copied!" feedback toast is visible.
+        let is_locked = self.state.lock().unwrap().status == Status::Locked;
+        let show_copied_toast = self
+            .copied_at
+            .map(|t| t.elapsed() < ui::COPIED_TOAST_DURATION)
+            .unwrap_or(false);
+
+        if is_locked || show_copied_toast {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 
-fn get_code_from_char(c: char) -> u16 {
-    match c {
-        'Q' => 16, 'W' => 17, 'E' => 18, 'R' => 19, 'T' => 20, 'Y' => 21, 'U' => 22, 'I' => 23, 'O' => 24, 'P' => 25,
-        'A' => 30, 'S' => 31, 'D' => 32, 'F' => 33, 'G' => 34, 'H' => 35, 'J' => 36, 'K' => 37, 'L' => 38,
-        'Z' => 44, 'X' => 45, 'C' => 46, 'V' => 47, 'B' => 48, 'N' => 49, 'M' => 50,
+pub fn get_code_from_char(c: char) -> u16 {
+    match c.to_ascii_uppercase() {
+        'Q' => 16,
+        'W' => 17,
+        'E' => 18,
+        'R' => 19,
+        'T' => 20,
+        'Y' => 21,
+        'U' => 22,
+        'I' => 23,
+        'O' => 24,
+        'P' => 25,
+        'A' => 30,
+        'S' => 31,
+        'D' => 32,
+        'F' => 33,
+        'G' => 34,
+        'H' => 35,
+        'J' => 36,
+        'K' => 37,
+        'L' => 38,
+        'Z' => 44,
+        'X' => 45,
+        'C' => 46,
+        'V' => 47,
+        'B' => 48,
+        'N' => 49,
+        'M' => 50,
         _ => 16,
     }
 }
 
-fn load_icon() -> egui::IconData {
-    let (icon_rgba, icon_width, icon_height) = {
-        let icon = include_bytes!("icon.png");
-        let image = image::load_from_memory(icon)
-            .expect("Failed to open icon path")
-            .into_rgba8();
-        let (width, height) = image.dimensions();
-        let rgba = image.into_raw();
-        (rgba, width, height)
-    };
-
-    egui::IconData {
-        rgba: icon_rgba,
-        width: icon_width,
-        height: icon_height,
+pub fn get_char_from_code(code: u16) -> char {
+    match code {
+        16 => 'Q',
+        17 => 'W',
+        18 => 'E',
+        19 => 'R',
+        20 => 'T',
+        21 => 'Y',
+        22 => 'U',
+        23 => 'I',
+        24 => 'O',
+        25 => 'P',
+        30 => 'A',
+        31 => 'S',
+        32 => 'D',
+        33 => 'F',
+        34 => 'G',
+        35 => 'H',
+        36 => 'J',
+        37 => 'K',
+        38 => 'L',
+        44 => 'Z',
+        45 => 'X',
+        46 => 'C',
+        47 => 'V',
+        48 => 'B',
+        49 => 'N',
+        50 => 'M',
+        _ => 'Q',
     }
+}
+
+pub fn normalize_unlock_key(input: &str) -> Option<(String, u16)> {
+    let ch = input.chars().find(|c| c.is_ascii_alphabetic())?;
+    let upper = ch.to_ascii_uppercase();
+    Some((upper.to_string(), get_code_from_char(upper)))
+}
+
+fn load_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let icon = include_bytes!("icon.png");
+    let image = image::load_from_memory(icon)
+        .expect("Failed to open icon path")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    (image.into_raw(), width, height)
+}
+
+fn load_icon() -> egui::IconData {
+    let (rgba, width, height) = load_icon_rgba();
+    egui::IconData {
+        rgba,
+        width,
+        height,
+    }
+}
+
+fn load_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let (rgba, width, height) = load_icon_rgba();
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+    ctx.load_texture("app_icon", color_image, egui::TextureOptions::LINEAR)
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([320.0, 240.0])
+            .with_inner_size([430.0, 520.0])
+            .with_min_inner_size([380.0, 460.0])
+            .with_resizable(true)
             .with_icon(load_icon()),
         ..Default::default()
     };
-    eframe::run_native("Keyboard Locker", options, Box::new(|cc| Box::new(KeyLockApp::new(cc))))
+    eframe::run_native(
+        "Keyboard Locker",
+        options,
+        Box::new(|cc| Box::new(KeyLockApp::new(cc))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn sample_state() -> AppState {
+        AppState {
+            status: Status::Idle,
+            unlock_key_code: 16,
+            unlock_key_name: "Q".to_string(),
+            devices: Vec::new(),
+            selected_device: None,
+            error_msg: None,
+            locked_since: None,
+            blocked_key_count: 0,
+        }
+    }
+
+    #[test]
+    fn test_key_code_roundtrip() {
+        let mut seen_codes = HashSet::new();
+        for ch in 'A'..='Z' {
+            let code = get_code_from_char(ch);
+            assert!(seen_codes.insert(code), "duplicate code for {ch}");
+            assert_eq!(get_char_from_code(code), ch);
+            assert_eq!(get_code_from_char(ch.to_ascii_lowercase()), code);
+        }
+        assert_eq!(get_code_from_char('!'), 16);
+        assert_eq!(get_char_from_code(999), 'Q');
+    }
+
+    #[test]
+    fn test_normalize_unlock_key() {
+        assert_eq!(normalize_unlock_key("x"), Some(("X".to_string(), 45)));
+        assert_eq!(normalize_unlock_key("q"), Some(("Q".to_string(), 16)));
+        assert_eq!(normalize_unlock_key("1"), None);
+        assert_eq!(normalize_unlock_key(""), None);
+    }
+
+    #[test]
+    fn test_format_elapsed() {
+        assert_eq!(ui::format_elapsed(0), "00:00");
+        assert_eq!(ui::format_elapsed(59), "00:59");
+        assert_eq!(ui::format_elapsed(65), "01:05");
+        assert_eq!(ui::format_elapsed(3661), "01:01:01");
+    }
+
+    #[test]
+    fn test_sync_selected_device() {
+        let mut state = sample_state();
+        let dev1 = InputDevice {
+            name: "Alpha Keyboard".to_string(),
+            path: PathBuf::from("/dev/input/event1"),
+        };
+        let dev2 = InputDevice {
+            name: "Beta Keyboard".to_string(),
+            path: PathBuf::from("/dev/input/event2"),
+        };
+
+        // Auto-selects first device
+        assert!(sync_selected_device(
+            &mut state,
+            vec![dev1.clone(), dev2.clone()]
+        ));
+        assert_eq!(state.selected_device, Some(dev1.path.clone()));
+
+        // Preserves existing selection when still connected
+        state.selected_device = Some(dev2.path.clone());
+        assert!(!sync_selected_device(
+            &mut state,
+            vec![dev1.clone(), dev2.clone()]
+        ));
+        assert_eq!(state.selected_device, Some(dev2.path.clone()));
+
+        // Falls back to first available device when selected disconnects
+        assert!(sync_selected_device(&mut state, vec![dev1.clone()]));
+        assert_eq!(state.selected_device, Some(dev1.path.clone()));
+
+        // Clears selection when list empties
+        assert!(sync_selected_device(&mut state, Vec::new()));
+        assert_eq!(state.selected_device, None);
+    }
 }
