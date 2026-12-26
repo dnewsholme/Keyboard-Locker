@@ -1,6 +1,6 @@
 # Maintainer: Daryl
 pkgname=keyboard-locker
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Lock your keyboard input"
 arch=('x86_64')

@@ -4,6 +4,7 @@ mod keys;
 mod notify_tray;
 mod ui;
 
+use std::collections::HashSet;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use eframe::egui;
 use evdev::{Device, Key};
 
 use config::AppConfig;
-use devices::{InputDevice, filter_visible_devices, scan_devices};
+use devices::{InputDevice, build_lock_candidates, filter_visible_devices, scan_devices};
 use keys::{UnlockKey, UnlockModifier, format_shortcut};
 use notify_tray::{TrayCommand, TraySnapshot, send_notification, spawn_tray, update_tray};
 
@@ -29,6 +30,7 @@ pub struct AppState {
     pub selected_device: Option<PathBuf>,
     pub preferred_device_name: Option<String>,
     pub preferred_device_path: Option<PathBuf>,
+    pub busy_device_paths: HashSet<PathBuf>,
     pub hide_virtual_duplicates: bool,
     pub auto_unlock_secs: Option<u64>,
     pub unlock_deadline: Option<Instant>,
@@ -87,6 +89,11 @@ pub enum Status {
 
 #[derive(Debug, Clone)]
 enum WorkerEvent {
+    Locked,
+    GrabbedFallback {
+        busy_paths: Vec<PathBuf>,
+        active_path: PathBuf,
+    },
     UnlockedByHotkey,
     UnlockedByTimer,
     UnlockedByUser,
@@ -122,6 +129,7 @@ impl KeyLockApp {
             selected_device: None,
             preferred_device_name: cfg.selected_device_name,
             preferred_device_path: cfg.selected_device_path,
+            busy_device_paths: HashSet::new(),
             hide_virtual_duplicates: cfg.hide_virtual_duplicates,
             auto_unlock_secs: cfg.auto_unlock_secs,
             unlock_deadline: None,
@@ -170,7 +178,7 @@ impl KeyLockApp {
     }
 
     fn start_lock(&mut self, path: PathBuf, ctx: &egui::Context) {
-        let (modifier, key, auto_unlock_secs, device_name, notifications_enabled, shortcut) = {
+        let (modifier, key, auto_unlock_secs, candidate_paths) = {
             let mut state = self.state.lock().unwrap();
             if state.status == Status::Locked {
                 return;
@@ -184,17 +192,13 @@ impl KeyLockApp {
                 .map(|secs| now + Duration::from_secs(secs));
             state.blocked_key_count = 0;
 
-            let name = state
-                .selected_device_info()
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "Keyboard".to_string());
+            let candidates =
+                build_lock_candidates(&path, &state.all_devices, &state.busy_device_paths);
             (
                 state.unlock_modifier,
                 state.unlock_key,
                 state.auto_unlock_secs,
-                name,
-                state.notifications_enabled,
-                state.shortcut_label(),
+                candidates,
             )
         };
 
@@ -208,7 +212,7 @@ impl KeyLockApp {
 
         thread::spawn(move || {
             lock_worker(
-                path,
+                candidate_paths,
                 rx,
                 thread_state,
                 thread_ctx,
@@ -219,15 +223,6 @@ impl KeyLockApp {
             );
         });
 
-        let body = if let Some(secs) = auto_unlock_secs {
-            format!(
-                "{device_name} locked · Press {shortcut} to unlock (auto-unlocks in {})",
-                ui::format_elapsed(secs)
-            )
-        } else {
-            format!("{device_name} locked · Press {shortcut} to unlock")
-        };
-        send_notification(notifications_enabled, "Keyboard Locked", &body);
         self.sync_tray();
     }
 
@@ -252,7 +247,12 @@ impl KeyLockApp {
 }
 
 pub fn sync_selected_device(state: &mut AppState, all_devices: Vec<InputDevice>) -> bool {
-    let visible = filter_visible_devices(&all_devices, state.hide_virtual_duplicates);
+    let visible = filter_visible_devices(
+        &all_devices,
+        state.hide_virtual_duplicates,
+        state.preferred_device_path.as_deref(),
+        &state.busy_device_paths,
+    );
     let list_changed = state.all_devices != all_devices || state.devices != visible;
     state.all_devices = all_devices;
     state.devices = visible;
@@ -295,7 +295,7 @@ pub fn sync_selected_device(state: &mut AppState, all_devices: Vec<InputDevice>)
 
 #[allow(clippy::too_many_arguments)]
 fn lock_worker(
-    path: PathBuf,
+    candidate_paths: Vec<PathBuf>,
     rx: Receiver<()>,
     state: Arc<Mutex<AppState>>,
     ctx: egui::Context,
@@ -304,29 +304,49 @@ fn lock_worker(
     target_key: UnlockKey,
     deadline: Option<Instant>,
 ) {
-    let mut device = match Device::open(&path) {
-        Ok(d) => d,
-        Err(e) => {
-            let msg = format!("Failed to open device: {e}");
-            let mut s = state.lock().unwrap();
-            s.error_msg = Some(msg.clone());
-            s.status = Status::Idle;
-            s.locked_since = None;
-            s.unlock_deadline = None;
-            drop(s);
-            let _ = event_tx.send(WorkerEvent::LockError(msg));
-            ctx.request_repaint();
-            return;
-        }
-    };
+    let mut grabbed: Option<(Device, PathBuf)> = None;
+    let mut tried_busy = Vec::new();
+    let mut last_error: Option<String> = None;
 
-    println!(
-        "Attempting to grab device: {}",
-        device.name().unwrap_or("Unknown")
-    );
-    if let Err(e) = device.grab() {
-        let msg = format!("Lock failed: {e}");
-        eprintln!("{msg}");
+    for candidate in &candidate_paths {
+        let mut device = match Device::open(candidate) {
+            Ok(d) => d,
+            Err(e) => {
+                last_error = Some(format!("Failed to open device: {e}"));
+                continue;
+            }
+        };
+
+        println!(
+            "Attempting to grab device: {} ({})",
+            device.name().unwrap_or("Unknown"),
+            candidate.display()
+        );
+        match device.grab() {
+            Ok(()) => {
+                println!("Device grabbed successfully: {}", candidate.display());
+                grabbed = Some((device, candidate.clone()));
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                eprintln!("Device busy ({}), checking fallback", candidate.display());
+                tried_busy.push(candidate.clone());
+                last_error = Some(format!("Lock failed: {e}"));
+            }
+            Err(e) => {
+                eprintln!("Failed to grab device: {e}");
+                last_error = Some(format!("Lock failed: {e}"));
+            }
+        }
+    }
+
+    let Some((mut device, active_path)) = grabbed else {
+        let msg = if !tried_busy.is_empty() && tried_busy.len() == candidate_paths.len() {
+            "Device is busy — already grabbed by another app (such as an overlay or input remapper)."
+                .to_string()
+        } else {
+            last_error.unwrap_or_else(|| "Lock failed: no available keyboard device".to_string())
+        };
         let mut s = state.lock().unwrap();
         s.error_msg = Some(msg.clone());
         s.status = Status::Idle;
@@ -336,8 +356,21 @@ fn lock_worker(
         let _ = event_tx.send(WorkerEvent::LockError(msg));
         ctx.request_repaint();
         return;
+    };
+
+    if !tried_busy.is_empty() {
+        let mut s = state.lock().unwrap();
+        s.busy_device_paths.extend(tried_busy.iter().cloned());
+        s.selected_device = Some(active_path.clone());
+        drop(s);
+        let _ = event_tx.send(WorkerEvent::GrabbedFallback {
+            busy_paths: tried_busy,
+            active_path: active_path.clone(),
+        });
     }
-    println!("Device grabbed successfully");
+
+    let _ = event_tx.send(WorkerEvent::Locked);
+    ctx.request_repaint();
 
     set_nonblocking(device.as_raw_fd());
 
@@ -453,16 +486,54 @@ impl eframe::App for KeyLockApp {
         // 1. Drain worker events (unlock notifications / errors)
         let mut tray_dirty = false;
         while let Ok(evt) = self.worker_event_rx.try_recv() {
-            let (notif_enabled, device_name) = {
-                let s = self.state.lock().unwrap();
-                let name = s
-                    .selected_device_info()
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "Keyboard".to_string());
-                (s.notifications_enabled, name)
-            };
             match evt {
+                WorkerEvent::GrabbedFallback {
+                    busy_paths,
+                    active_path,
+                } => {
+                    {
+                        let mut s = self.state.lock().unwrap();
+                        s.busy_device_paths.extend(busy_paths);
+                        s.selected_device = Some(active_path.clone());
+                        s.preferred_device_path = Some(active_path);
+                        let all = s.all_devices.clone();
+                        sync_selected_device(&mut s, all);
+                    }
+                    self.save_config();
+                }
+                WorkerEvent::Locked => {
+                    let (notif_enabled, device_name, shortcut, auto_unlock_secs) = {
+                        let s = self.state.lock().unwrap();
+                        let name = s
+                            .selected_device_info()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Keyboard".to_string());
+                        (
+                            s.notifications_enabled,
+                            name,
+                            s.shortcut_label(),
+                            s.auto_unlock_secs,
+                        )
+                    };
+                    let body = if let Some(secs) = auto_unlock_secs {
+                        format!(
+                            "{device_name} locked · Press {shortcut} to unlock (auto-unlocks in {})",
+                            ui::format_elapsed(secs)
+                        )
+                    } else {
+                        format!("{device_name} locked · Press {shortcut} to unlock")
+                    };
+                    send_notification(notif_enabled, "Keyboard Locked", &body);
+                }
                 WorkerEvent::UnlockedByHotkey => {
+                    let (notif_enabled, device_name) = {
+                        let s = self.state.lock().unwrap();
+                        let name = s
+                            .selected_device_info()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Keyboard".to_string());
+                        (s.notifications_enabled, name)
+                    };
                     send_notification(
                         notif_enabled,
                         "Keyboard Unlocked",
@@ -470,6 +541,14 @@ impl eframe::App for KeyLockApp {
                     );
                 }
                 WorkerEvent::UnlockedByTimer => {
+                    let (notif_enabled, device_name) = {
+                        let s = self.state.lock().unwrap();
+                        let name = s
+                            .selected_device_info()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Keyboard".to_string());
+                        (s.notifications_enabled, name)
+                    };
                     send_notification(
                         notif_enabled,
                         "Keyboard Unlocked",
@@ -477,6 +556,14 @@ impl eframe::App for KeyLockApp {
                     );
                 }
                 WorkerEvent::UnlockedByUser => {
+                    let (notif_enabled, device_name) = {
+                        let s = self.state.lock().unwrap();
+                        let name = s
+                            .selected_device_info()
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Keyboard".to_string());
+                        (s.notifications_enabled, name)
+                    };
                     send_notification(
                         notif_enabled,
                         "Keyboard Unlocked",
@@ -484,6 +571,7 @@ impl eframe::App for KeyLockApp {
                     );
                 }
                 WorkerEvent::LockError(msg) => {
+                    let notif_enabled = self.state.lock().unwrap().notifications_enabled;
                     send_notification(notif_enabled, "Keyboard Locker Error", &msg);
                 }
             }
@@ -692,8 +780,8 @@ fn load_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 520.0])
-            .with_min_inner_size([400.0, 440.0])
+            .with_inner_size([460.0, 560.0])
+            .with_min_inner_size([420.0, 520.0])
             .with_resizable(true)
             .with_icon(load_icon()),
         ..Default::default()
@@ -720,6 +808,7 @@ mod tests {
             selected_device: None,
             preferred_device_name: None,
             preferred_device_path: None,
+            busy_device_paths: HashSet::new(),
             hide_virtual_duplicates: true,
             auto_unlock_secs: None,
             unlock_deadline: None,

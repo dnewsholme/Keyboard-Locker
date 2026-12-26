@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use evdev::{BusType, Key, RelativeAxisType};
 
@@ -122,23 +122,74 @@ pub fn scan_devices() -> Vec<InputDevice> {
 pub fn filter_visible_devices(
     all: &[InputDevice],
     hide_virtual_duplicates: bool,
+    preferred_path: Option<&Path>,
+    busy_paths: &HashSet<PathBuf>,
 ) -> Vec<InputDevice> {
     if !hide_virtual_duplicates {
         return all.to_vec();
     }
 
-    let physical_names: HashSet<String> = all
+    let available_physical_names: HashSet<String> = all
         .iter()
-        .filter(|d| !d.connection.is_virtual())
+        .filter(|d| !d.connection.is_virtual() && !busy_paths.contains(&d.path))
+        .map(|d| d.name.to_ascii_lowercase())
+        .collect();
+
+    let available_virtual_names: HashSet<String> = all
+        .iter()
+        .filter(|d| d.connection.is_virtual() && !busy_paths.contains(&d.path))
         .map(|d| d.name.to_ascii_lowercase())
         .collect();
 
     all.iter()
         .filter(|d| {
-            !d.connection.is_virtual() || !physical_names.contains(&d.name.to_ascii_lowercase())
+            let lower_name = d.name.to_ascii_lowercase();
+            if d.connection.is_virtual() {
+                preferred_path == Some(d.path.as_path())
+                    || !available_physical_names.contains(&lower_name)
+            } else {
+                !(busy_paths.contains(&d.path) && available_virtual_names.contains(&lower_name))
+            }
         })
         .cloned()
         .collect()
+}
+
+pub fn build_lock_candidates(
+    selected: &Path,
+    all: &[InputDevice],
+    busy_paths: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![selected.to_path_buf()];
+
+    let Some(target_name) = all
+        .iter()
+        .find(|d| d.path.as_path() == selected)
+        .map(|d| d.name.to_ascii_lowercase())
+    else {
+        return candidates;
+    };
+
+    let mut non_busy_siblings = Vec::new();
+    let mut busy_siblings = Vec::new();
+
+    for dev in all {
+        if dev.path.as_path() == selected {
+            continue;
+        }
+        if dev.name.to_ascii_lowercase() != target_name {
+            continue;
+        }
+        if busy_paths.contains(&dev.path) {
+            busy_siblings.push(dev.path.clone());
+        } else {
+            non_busy_siblings.push(dev.path.clone());
+        }
+    }
+
+    candidates.extend(non_busy_siblings);
+    candidates.extend(busy_siblings);
+    candidates
 }
 
 pub fn hidden_virtual_count(all: &[InputDevice], visible: &[InputDevice]) -> usize {
@@ -237,14 +288,74 @@ mod tests {
             },
         ];
 
-        let filtered = filter_visible_devices(&all, true);
+        let no_busy = HashSet::new();
+        let filtered = filter_visible_devices(&all, true, None, &no_busy);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].path, PathBuf::from("/dev/input/event8"));
         assert_eq!(filtered[1].path, PathBuf::from("/dev/input/event99"));
         assert_eq!(hidden_virtual_count(&all, &filtered), 1);
 
-        let unfiltered = filter_visible_devices(&all, false);
+        let unfiltered = filter_visible_devices(&all, false, None, &no_busy);
         assert_eq!(unfiltered.len(), 3);
         assert_eq!(hidden_virtual_count(&all, &unfiltered), 0);
+    }
+
+    #[test]
+    fn test_filter_visible_devices_busy_physical_promotes_virtual() {
+        let all = vec![
+            InputDevice {
+                name: "DELL Technologies Keyboard".to_string(),
+                path: PathBuf::from("/dev/input/event8"),
+                connection: DeviceConnection::Usb,
+            },
+            InputDevice {
+                name: "DELL Technologies Keyboard".to_string(),
+                path: PathBuf::from("/dev/input/event261"),
+                connection: DeviceConnection::Virtual,
+            },
+        ];
+
+        let mut busy = HashSet::new();
+        busy.insert(PathBuf::from("/dev/input/event8"));
+
+        let promoted = filter_visible_devices(&all, true, None, &busy);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].path, PathBuf::from("/dev/input/event261"));
+
+        let no_busy = HashSet::new();
+        let preferred_virtual =
+            filter_visible_devices(&all, true, Some(Path::new("/dev/input/event261")), &no_busy);
+        assert_eq!(preferred_virtual.len(), 2);
+    }
+
+    #[test]
+    fn test_build_lock_candidates() {
+        let all = vec![
+            InputDevice {
+                name: "DELL Technologies Keyboard".to_string(),
+                path: PathBuf::from("/dev/input/event8"),
+                connection: DeviceConnection::Usb,
+            },
+            InputDevice {
+                name: "AT Translated Set 2 keyboard".to_string(),
+                path: PathBuf::from("/dev/input/event3"),
+                connection: DeviceConnection::Internal,
+            },
+            InputDevice {
+                name: "DELL Technologies Keyboard".to_string(),
+                path: PathBuf::from("/dev/input/event261"),
+                connection: DeviceConnection::Virtual,
+            },
+        ];
+
+        let candidates =
+            build_lock_candidates(Path::new("/dev/input/event8"), &all, &HashSet::new());
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/dev/input/event8"),
+                PathBuf::from("/dev/input/event261"),
+            ]
+        );
     }
 }
