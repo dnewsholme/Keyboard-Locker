@@ -51,10 +51,7 @@ pub fn is_keyboard_device(caps: DeviceCapabilities<'_>) -> bool {
         return false;
     }
     let lower = caps.name.to_ascii_lowercase();
-    if lower.contains("mouse") && !lower.contains("keyboard") && !lower.contains("kbd") {
-        return false;
-    }
-    true
+    !(lower.contains("mouse") && !lower.contains("keyboard") && !lower.contains("kbd"))
 }
 
 pub fn classify_connection(bus_type: BusType, physical_path: Option<&str>) -> DeviceConnection {
