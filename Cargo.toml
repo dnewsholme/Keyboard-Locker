@@ -1,6 +1,6 @@
 [package]
 name = "keyboard-locker"
-version = "0.1.10"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -9,3 +9,5 @@ eframe = "0.24.0"
 crossbeam-channel = "0.5.8"
 image = "0.24"
 libc = "0.2"
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+notify-rust = "4.19"

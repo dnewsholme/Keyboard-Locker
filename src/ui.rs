@@ -6,7 +6,9 @@ use eframe::egui::{
     Sense, Stroke, Vec2,
 };
 
-use crate::{AppState, Status, get_char_from_code, get_code_from_char, normalize_unlock_key};
+use crate::devices::{DeviceConnection, hidden_virtual_count};
+use crate::keys::{ALL_KEYS, PRESET_KEYS, UnlockModifier};
+use crate::{AppState, Status};
 
 // Dark slate palette harmonizing with the app icon's blue/teal keyboard.
 pub const BG_CANVAS: Color32 = Color32::from_rgb(15, 18, 24);
@@ -33,10 +35,19 @@ pub const STATUS_WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const STATUS_WARN_TEXT: Color32 = Color32::from_rgb(252, 211, 77);
 
 pub const COPIED_TOAST_DURATION: Duration = Duration::from_millis(2500);
-const PRESET_KEYS: [char; 4] = ['Q', 'L', 'K', 'U'];
+
+const AUTO_UNLOCK_PRESETS: &[(Option<u64>, &str)] = &[
+    (None, "Off"),
+    (Some(300), "5m"),
+    (Some(900), "15m"),
+    (Some(1800), "30m"),
+    (Some(3600), "1h"),
+];
 
 pub enum UiAction {
     RefreshDevices,
+    ToggleVirtualDuplicates,
+    PreferenceChanged,
     Lock(PathBuf),
     Unlock,
     CopiedCommand,
@@ -92,8 +103,8 @@ pub fn configure_style(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.combo_height = 200.0;
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
+    style.spacing.combo_height = 220.0;
+    style.spacing.interact_size = Vec2::new(40.0, 26.0);
     ctx.set_style(style);
 }
 
@@ -121,7 +132,6 @@ fn paint_padlock(painter: &egui::Painter, rect: Rect, locked: bool, color: Color
     let h = rect.height();
     let stroke_w = (w * 0.11).max(1.5);
 
-    // Rounded lock body
     let body_top = rect.top() + h * 0.44;
     let body_rect = Rect::from_min_max(
         Pos2::new(rect.left() + w * 0.18, body_top),
@@ -129,7 +139,6 @@ fn paint_padlock(painter: &egui::Painter, rect: Rect, locked: bool, color: Color
     );
     painter.rect_filled(body_rect, Rounding::same(w * 0.14), color);
 
-    // Subtle dark keyhole cutout
     let keyhole_center = Pos2::new(body_rect.center().x, body_rect.center().y - h * 0.02);
     let cutout_color = Color32::from_rgba_unmultiplied(15, 18, 24, 190);
     painter.circle_filled(keyhole_center, (w * 0.08).max(1.4), cutout_color);
@@ -141,7 +150,6 @@ fn paint_padlock(painter: &egui::Painter, rect: Rect, locked: bool, color: Color
         Stroke::new((w * 0.06).max(1.2), cutout_color),
     );
 
-    // U-shaped shackle (open state lifts and shifts left slightly)
     let shackle_half_w = w * 0.21;
     let shackle_cx = if locked {
         rect.center().x
@@ -185,7 +193,6 @@ fn paint_keyboard_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
     painter.rect_stroke(body, Rounding::same(2.5), Stroke::new(1.4_f32, color));
 
-    // Top row keycaps
     let key_y1 = body.top() + body.height() * 0.28;
     let key_y2 = body.top() + body.height() * 0.52;
     let cols = 4;
@@ -198,7 +205,6 @@ fn paint_keyboard_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         painter.circle_filled(Pos2::new(x, key_y2), 1.0, color);
     }
 
-    // Spacebar
     let bar_y = body.bottom() - body.height() * 0.20;
     painter.line_segment(
         [
@@ -223,6 +229,27 @@ fn paint_key_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
+fn paint_sliders_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let y1 = rect.top() + rect.height() * 0.30;
+    let y2 = rect.top() + rect.height() * 0.70;
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 1.5, y1),
+            Pos2::new(rect.right() - 1.5, y1),
+        ],
+        Stroke::new(1.4_f32, color),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 1.5, y2),
+            Pos2::new(rect.right() - 1.5, y2),
+        ],
+        Stroke::new(1.4_f32, color),
+    );
+    painter.circle_filled(Pos2::new(rect.left() + rect.width() * 0.65, y1), 2.3, color);
+    painter.circle_filled(Pos2::new(rect.left() + rect.width() * 0.35, y2), 2.3, color);
+}
+
 fn paint_alert_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let center = rect.center();
     let radius = rect.width().min(rect.height()) * 0.45;
@@ -237,6 +264,12 @@ fn paint_alert_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.circle_filled(Pos2::new(center.x, center.y + radius * 0.44), 1.1, color);
 }
 
+enum SectionIcon {
+    Keyboard,
+    Key,
+    Options,
+}
+
 fn draw_section_label(ui: &mut egui::Ui, label: &str, icon_kind: SectionIcon) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -244,14 +277,10 @@ fn draw_section_label(ui: &mut egui::Ui, label: &str, icon_kind: SectionIcon) {
         match icon_kind {
             SectionIcon::Keyboard => paint_keyboard_icon(ui.painter(), rect, TEXT_DIM),
             SectionIcon::Key => paint_key_icon(ui.painter(), rect, TEXT_DIM),
+            SectionIcon::Options => paint_sliders_icon(ui.painter(), rect, TEXT_DIM),
         }
         ui.label(RichText::new(label).size(11.0).strong().color(TEXT_DIM));
     });
-}
-
-enum SectionIcon {
-    Keyboard,
-    Key,
 }
 
 fn draw_status_pill(ui: &mut egui::Ui, status: &Status, has_devices: bool, time: f64) {
@@ -307,16 +336,86 @@ fn draw_status_pill(ui: &mut egui::Ui, status: &Status, has_devices: bool, time:
         });
 }
 
+fn draw_connection_badge(ui: &mut egui::Ui, connection: DeviceConnection) {
+    let (bg, border, text) = match connection {
+        DeviceConnection::Usb => (
+            Color32::from_rgba_unmultiplied(14, 165, 233, 28),
+            Color32::from_rgba_unmultiplied(14, 165, 233, 95),
+            Color32::from_rgb(125, 211, 252),
+        ),
+        DeviceConnection::Bluetooth => (
+            Color32::from_rgba_unmultiplied(99, 102, 241, 32),
+            Color32::from_rgba_unmultiplied(99, 102, 241, 100),
+            Color32::from_rgb(165, 180, 252),
+        ),
+        DeviceConnection::Internal => (
+            Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 90),
+            Color32::from_rgb(110, 231, 183),
+        ),
+        DeviceConnection::Virtual => (
+            Color32::from_rgba_unmultiplied(245, 158, 11, 24),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 88),
+            STATUS_WARN_TEXT,
+        ),
+        DeviceConnection::Other => (
+            Color32::from_rgba_unmultiplied(148, 163, 184, 24),
+            Color32::from_rgba_unmultiplied(148, 163, 184, 80),
+            TEXT_MUTED,
+        ),
+    };
+
+    Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(Margin::symmetric(6.0, 1.5))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(connection.badge())
+                    .size(10.0)
+                    .strong()
+                    .color(text),
+            );
+        });
+}
+
+fn draw_pill_button(ui: &mut egui::Ui, label: &str, selected: bool, min_w: f32) -> egui::Response {
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(14, 165, 233, 45)
+    } else {
+        BG_INSET
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, ACCENT_PRIMARY)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
+    let text_color = if selected {
+        Color32::from_rgb(125, 211, 252)
+    } else {
+        TEXT_MUTED
+    };
+
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).strong().color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .min_size(Vec2::new(min_w, 24.0))
+            .rounding(Rounding::same(6.0)),
+    )
+}
+
 fn draw_keycap(ui: &mut egui::Ui, label: &str) {
     Frame::none()
         .fill(BG_INSET)
         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
         .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(9.0, 4.0))
+        .inner_margin(Margin::symmetric(8.0, 3.5))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(label)
-                    .size(12.5)
+                    .size(12.0)
                     .strong()
                     .monospace()
                     .color(TEXT_PRIMARY),
@@ -509,28 +608,58 @@ pub fn render_ui(
 
                     if is_idle {
                         // ── Card 1: Keyboard Device ─────────────────────
+                        let hidden_virtual = hidden_virtual_count(&state.all_devices, &state.devices);
+                        let has_any_virtual = state
+                            .all_devices
+                            .iter()
+                            .any(|d| d.connection.is_virtual());
+
                         card_frame().show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 draw_section_label(ui, "KEYBOARD DEVICE", SectionIcon::Keyboard);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let refresh = ui.add(
-                                        egui::Button::new(RichText::new("Refresh").size(11.5))
-                                            .min_size(Vec2::new(62.0, 22.0))
+                                        egui::Button::new(RichText::new("Refresh").size(11.0))
+                                            .min_size(Vec2::new(58.0, 22.0))
                                             .rounding(Rounding::same(6.0)),
                                     );
                                     if refresh.clicked() {
                                         action = Some(UiAction::RefreshDevices);
                                     }
-                                    if has_devices {
-                                        let count_text = if state.devices.len() == 1 {
-                                            "1 found".to_string()
-                                        } else {
-                                            format!("{} found", state.devices.len())
-                                        };
-                                        ui.label(
-                                            RichText::new(count_text).size(11.0).color(TEXT_DIM),
+
+                                    if hidden_virtual > 0 {
+                                        let label = format!("+{hidden_virtual} virtual");
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(label).size(10.5).color(TEXT_MUTED),
+                                            )
+                                            .fill(BG_INSET)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .min_size(Vec2::new(54.0, 22.0))
+                                            .rounding(Rounding::same(6.0)),
                                         );
+                                        if btn
+                                            .on_hover_text("Show duplicate virtual keyboard nodes")
+                                            .clicked()
+                                        {
+                                            action = Some(UiAction::ToggleVirtualDuplicates);
+                                        }
+                                    } else if !state.hide_virtual_duplicates && has_any_virtual {
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("Hide virtual")
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(125, 211, 252)),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(14, 165, 233, 28))
+                                            .stroke(Stroke::new(1.0_f32, ACCENT_PRIMARY))
+                                            .min_size(Vec2::new(66.0, 22.0))
+                                            .rounding(Rounding::same(6.0)),
+                                        );
+                                        if btn.clicked() {
+                                            action = Some(UiAction::ToggleVirtualDuplicates);
+                                        }
                                     }
                                 });
                             });
@@ -635,16 +764,21 @@ pub fn render_ui(
                                     .map(|d| d.name.as_str())
                                     .unwrap_or("Select a keyboard")
                                     .to_string();
-                                let selected_path =
-                                    selected_device.map(|d| d.path.display().to_string());
+                                let selected_meta = selected_device
+                                    .map(|d| (d.connection, d.path.display().to_string()));
+                                let prev_selected = state.selected_device.clone();
 
                                 egui::ComboBox::from_id_source("device_selector")
                                     .selected_text(selected_text)
                                     .width(ui.available_width())
                                     .show_ui(ui, |ui| {
                                         for dev in &devices {
-                                            let entry =
-                                                format!("{}  —  {}", dev.name, dev.path.display());
+                                            let entry = format!(
+                                                "[{}] {}  —  {}",
+                                                dev.connection.badge(),
+                                                dev.name,
+                                                dev.path.display()
+                                            );
                                             ui.selectable_value(
                                                 &mut state.selected_device,
                                                 Some(dev.path.clone()),
@@ -653,14 +787,21 @@ pub fn render_ui(
                                         }
                                     });
 
-                                if let Some(path) = selected_path {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!("Device path: {path}"))
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(TEXT_DIM),
-                                    );
+                                if state.selected_device != prev_selected {
+                                    action = Some(UiAction::PreferenceChanged);
+                                }
+
+                                if let Some((conn, path)) = selected_meta {
+                                    ui.add_space(5.0);
+                                    ui.horizontal(|ui| {
+                                        draw_connection_badge(ui, conn);
+                                        ui.label(
+                                            RichText::new(path)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(TEXT_DIM),
+                                        );
+                                    });
                                 }
                             }
                         });
@@ -668,100 +809,137 @@ pub fn render_ui(
                         ui.add_space(10.0);
 
                         // ── Card 2: Unlock Shortcut ─────────────────────
-                        let active_key = get_char_from_code(state.unlock_key_code);
                         card_frame().show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 draw_section_label(ui, "UNLOCK SHORTCUT", SectionIcon::Key);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new("Left or Right Ctrl")
-                                            .size(11.0)
-                                            .color(TEXT_DIM),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for modifier in UnlockModifier::ALL.into_iter().rev() {
+                                        let selected = state.unlock_modifier == modifier;
+                                        if draw_pill_button(
+                                            ui,
+                                            modifier.compact_label(),
+                                            selected,
+                                            42.0,
+                                        )
+                                        .clicked()
+                                            && !selected
+                                        {
+                                            state.unlock_modifier = modifier;
+                                            action = Some(UiAction::PreferenceChanged);
+                                        }
+                                    }
                                 });
                             });
 
                             ui.add_space(8.0);
 
                             ui.horizontal(|ui| {
-                                draw_keycap(ui, "Ctrl");
-                                ui.label(
-                                    RichText::new("+").size(14.0).strong().color(TEXT_MUTED),
-                                );
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for cap in state.unlock_modifier.keycaps() {
+                                    draw_keycap(ui, cap);
+                                    ui.label(
+                                        RichText::new("+").size(13.0).strong().color(TEXT_MUTED),
+                                    );
+                                }
 
-                                let response = ui.add(
-                                    egui::TextEdit::singleline(&mut state.unlock_key_name)
-                                        .char_limit(1)
-                                        .desired_width(42.0)
-                                        .horizontal_align(Align::Center)
-                                        .margin(Vec2::new(6.0, 5.0))
-                                        .font(FontId::new(15.0, egui::FontFamily::Monospace)),
-                                );
-
-                                if response.changed() {
-                                    if let Some((normalized, code)) =
-                                        normalize_unlock_key(&state.unlock_key_name)
-                                    {
-                                        state.unlock_key_name = normalized;
-                                        state.unlock_key_code = code;
-                                    } else {
-                                        state.unlock_key_name.clear();
-                                    }
-                                } else if response.lost_focus() && state.unlock_key_name.is_empty()
-                                {
-                                    state.unlock_key_name = active_key.to_string();
+                                let prev_key = state.unlock_key;
+                                egui::ComboBox::from_id_source("unlock_key_selector")
+                                    .selected_text(
+                                        RichText::new(state.unlock_key.label)
+                                            .size(12.5)
+                                            .strong()
+                                            .monospace(),
+                                    )
+                                    .width(66.0)
+                                    .show_ui(ui, |ui| {
+                                        for &k in ALL_KEYS {
+                                            ui.selectable_value(
+                                                &mut state.unlock_key,
+                                                k,
+                                                RichText::new(k.label).monospace(),
+                                            );
+                                        }
+                                    });
+                                if state.unlock_key != prev_key {
+                                    action = Some(UiAction::PreferenceChanged);
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     for preset in PRESET_KEYS.iter().rev() {
-                                        let selected = active_key == *preset;
-                                        let fill = if selected {
-                                            Color32::from_rgba_unmultiplied(14, 165, 233, 45)
-                                        } else {
-                                            BG_INSET
-                                        };
-                                        let stroke = if selected {
-                                            Stroke::new(1.0_f32, ACCENT_PRIMARY)
-                                        } else {
-                                            Stroke::new(1.0_f32, BORDER_SUBTLE)
-                                        };
-                                        let text_color = if selected {
-                                            Color32::from_rgb(125, 211, 252)
-                                        } else {
-                                            TEXT_MUTED
-                                        };
-                                        let btn = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(preset.to_string())
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .monospace()
-                                                    .color(text_color),
-                                            )
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .min_size(Vec2::new(28.0, 26.0))
-                                            .rounding(Rounding::same(6.0)),
-                                        );
-                                        if btn.clicked() {
-                                            state.unlock_key_name = preset.to_string();
-                                            state.unlock_key_code = get_code_from_char(*preset);
+                                        let selected = state.unlock_key == *preset;
+                                        if draw_pill_button(ui, preset.label, selected, 34.0)
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            state.unlock_key = *preset;
+                                            action = Some(UiAction::PreferenceChanged);
                                         }
                                     }
                                 });
                             });
 
                             ui.add_space(6.0);
-                            let active_key_display = get_char_from_code(state.unlock_key_code);
                             ui.label(
                                 RichText::new(format!(
-                                    "Press Ctrl + {active_key_display} anytime to release the keyboard."
+                                    "Press {} anytime to release the keyboard.",
+                                    state.shortcut_label()
                                 ))
-                                .size(11.5)
+                                .size(11.0)
                                 .color(TEXT_DIM),
                             );
+                        });
+
+                        ui.add_space(10.0);
+
+                        // ── Card 3: Options ─────────────────────────────
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                draw_section_label(ui, "OPTIONS", SectionIcon::Options);
+                            });
+
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Auto-unlock timer")
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(secs, label) in AUTO_UNLOCK_PRESETS.iter().rev() {
+                                        let selected = state.auto_unlock_secs == secs;
+                                        if draw_pill_button(ui, label, selected, 36.0).clicked()
+                                            && !selected
+                                        {
+                                            state.auto_unlock_secs = secs;
+                                            action = Some(UiAction::PreferenceChanged);
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(6.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Desktop notifications")
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let on = state.notifications_enabled;
+                                    let label = if on { "On" } else { "Off" };
+                                    if draw_pill_button(ui, label, on, 44.0).clicked() {
+                                        state.notifications_enabled = !on;
+                                        action = Some(UiAction::PreferenceChanged);
+                                    }
+                                });
+                            });
                         });
 
                         ui.add_space(12.0);
@@ -788,22 +966,20 @@ pub fn render_ui(
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(
-                                    "Mouse clicks remain active — unlock via shortcut or button.",
+                                    "Mouse clicks remain active — unlock via shortcut, button, or tray.",
                                 )
-                                .size(11.5)
+                                .size(11.0)
                                 .color(TEXT_DIM),
                             );
                         });
                     } else {
                         // ── Focused Locked View ─────────────────────────
-                        let selected_device = state
-                            .devices
-                            .iter()
-                            .find(|d| Some(&d.path) == state.selected_device.as_ref());
+                        let selected_device = state.selected_device_info();
                         let locked_device_name = selected_device
                             .map(|d| d.name.as_str())
                             .unwrap_or("Selected keyboard")
                             .to_string();
+                        let locked_device_conn = selected_device.map(|d| d.connection);
                         let locked_device_path = selected_device
                             .map(|d| d.path.display().to_string())
                             .or_else(|| {
@@ -818,7 +994,6 @@ pub fn render_ui(
                             .unwrap_or(0);
                         let elapsed_text = format_elapsed(elapsed_secs);
                         let blocked_text = state.blocked_key_count.to_string();
-                        let active_key_str = get_char_from_code(state.unlock_key_code).to_string();
 
                         Frame::none()
                             .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
@@ -831,7 +1006,6 @@ pub fn render_ui(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
 
-                                // Header row with soft crimson padlock badge
                                 ui.horizontal(|ui| {
                                     let (badge_rect, _) =
                                         ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
@@ -853,7 +1027,7 @@ pub fn render_ui(
 
                                     ui.add_space(6.0);
                                     ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.spacing_mut().item_spacing.y = 3.0;
                                         ui.label(
                                             RichText::new("Keyboard Locked")
                                                 .size(17.0)
@@ -865,20 +1039,24 @@ pub fn render_ui(
                                                 .size(12.5)
                                                 .color(TEXT_PRIMARY),
                                         );
-                                        if let Some(path) = locked_device_path {
-                                            ui.label(
-                                                RichText::new(path)
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if let Some(conn) = locked_device_conn {
+                                                draw_connection_badge(ui, conn);
+                                            }
+                                            if let Some(path) = locked_device_path {
+                                                ui.label(
+                                                    RichText::new(path)
+                                                        .size(11.0)
+                                                        .monospace()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            }
+                                        });
                                     });
                                 });
 
                                 ui.add_space(14.0);
 
-                                // Side-by-side stat tiles
                                 let tile_gap = 8.0;
                                 let tile_width = (ui.available_width() - tile_gap) * 0.5;
                                 ui.horizontal(|ui| {
@@ -887,7 +1065,76 @@ pub fn render_ui(
                                     draw_stat_tile(ui, tile_width, "KEYS BLOCKED", &blocked_text);
                                 });
 
-                                ui.add_space(14.0);
+                                // Optional auto-unlock countdown + progress bar
+                                if let (Some(deadline), Some(total_secs)) =
+                                    (state.unlock_deadline, state.auto_unlock_secs)
+                                {
+                                    ui.add_space(10.0);
+                                    let remaining =
+                                        deadline.saturating_duration_since(Instant::now());
+                                    let remaining_secs = remaining.as_secs();
+                                    let progress = if total_secs > 0 {
+                                        (1.0 - (remaining.as_secs_f32() / total_secs as f32))
+                                            .clamp(0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+
+                                    Frame::none()
+                                        .fill(BG_INSET)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(8.0))
+                                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("AUTO-UNLOCK")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(TEXT_DIM),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format_elapsed(
+                                                                remaining_secs,
+                                                            ))
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .monospace()
+                                                            .color(Color32::from_rgb(
+                                                                125, 211, 252,
+                                                            )),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(5.0);
+                                            let bar_w = ui.available_width();
+                                            let (bar_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(bar_w, 5.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar_rect,
+                                                Rounding::same(3.0),
+                                                Color32::from_rgb(30, 38, 52),
+                                            );
+                                            let fill_rect = Rect::from_min_size(
+                                                bar_rect.min,
+                                                Vec2::new(bar_w * progress, 5.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                fill_rect,
+                                                Rounding::same(3.0),
+                                                ACCENT_PRIMARY,
+                                            );
+                                        });
+                                }
+
+                                ui.add_space(12.0);
 
                                 // Centered shortcut reminder inside an inset pill
                                 Frame::none()
@@ -897,39 +1144,34 @@ pub fn render_ui(
                                     .inner_margin(Margin::symmetric(12.0, 9.0))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        ui.columns(1, |cols| {
-                                            cols[0].vertical_centered(|ui| {
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(ui.available_width(), 24.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        let content_w = 186.0;
-                                                        let pad =
-                                                            ((ui.available_width() - content_w)
-                                                                * 0.5)
-                                                                .max(0.0);
-                                                        ui.add_space(pad);
-                                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                                        ui.label(
-                                                            RichText::new("Press")
-                                                                .size(12.0)
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                        draw_keycap(ui, "Ctrl");
-                                                        ui.label(
-                                                            RichText::new("+")
-                                                                .size(12.0)
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                        draw_keycap(ui, &active_key_str);
-                                                        ui.label(
-                                                            RichText::new("to unlock")
-                                                                .size(12.0)
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                    },
+                                        let keycaps = state.unlock_modifier.keycaps();
+                                        let approx_w = 135.0
+                                            + (keycaps.len() as f32 * 56.0)
+                                            + (state.unlock_key.label.len() as f32 * 8.0);
+                                        ui.horizontal(|ui| {
+                                            let pad = ((ui.available_width() - approx_w) * 0.5)
+                                                .max(0.0);
+                                            ui.add_space(pad);
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                RichText::new("Press")
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for cap in keycaps {
+                                                draw_keycap(ui, cap);
+                                                ui.label(
+                                                    RichText::new("+")
+                                                        .size(12.0)
+                                                        .color(TEXT_MUTED),
                                                 );
-                                            });
+                                            }
+                                            draw_keycap(ui, state.unlock_key.label);
+                                            ui.label(
+                                                RichText::new("to unlock")
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
+                                            );
                                         });
                                     });
 

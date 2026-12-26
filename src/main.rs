@@ -1,3 +1,7 @@
+mod config;
+mod devices;
+mod keys;
+mod notify_tray;
 mod ui;
 
 use std::os::unix::io::AsRawFd;
@@ -8,24 +12,71 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
-use evdev::{Device, Key, RelativeAxisType};
+use evdev::{Device, Key};
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct InputDevice {
-    pub name: String,
-    pub path: PathBuf,
-}
+use config::AppConfig;
+use devices::{InputDevice, filter_visible_devices, scan_devices};
+use keys::{UnlockKey, UnlockModifier, format_shortcut};
+use notify_tray::{TrayCommand, TraySnapshot, send_notification, spawn_tray, update_tray};
 
 #[derive(PartialEq, Clone)]
 pub struct AppState {
     pub status: Status,
-    pub unlock_key_code: u16, // The raw evdev code (Default 16 = KEY_Q)
-    pub unlock_key_name: String,
+    pub unlock_modifier: UnlockModifier,
+    pub unlock_key: UnlockKey,
+    pub all_devices: Vec<InputDevice>,
     pub devices: Vec<InputDevice>,
     pub selected_device: Option<PathBuf>,
+    pub preferred_device_name: Option<String>,
+    pub preferred_device_path: Option<PathBuf>,
+    pub hide_virtual_duplicates: bool,
+    pub auto_unlock_secs: Option<u64>,
+    pub unlock_deadline: Option<Instant>,
+    pub notifications_enabled: bool,
     pub error_msg: Option<String>,
     pub locked_since: Option<Instant>,
     pub blocked_key_count: u64,
+}
+
+impl AppState {
+    pub fn shortcut_label(&self) -> String {
+        format_shortcut(self.unlock_modifier, self.unlock_key)
+    }
+
+    pub fn selected_device_info(&self) -> Option<&InputDevice> {
+        let sel = self.selected_device.as_ref()?;
+        self.devices
+            .iter()
+            .find(|d| &d.path == sel)
+            .or_else(|| self.all_devices.iter().find(|d| &d.path == sel))
+    }
+
+    pub fn to_config(&self) -> AppConfig {
+        let selected_info = self.selected_device_info();
+        AppConfig {
+            selected_device_name: selected_info
+                .map(|d| d.name.clone())
+                .or_else(|| self.preferred_device_name.clone()),
+            selected_device_path: self
+                .selected_device
+                .clone()
+                .or_else(|| self.preferred_device_path.clone()),
+            unlock_modifier: self.unlock_modifier,
+            unlock_key: self.unlock_key,
+            auto_unlock_secs: self.auto_unlock_secs,
+            notifications_enabled: self.notifications_enabled,
+            hide_virtual_duplicates: self.hide_virtual_duplicates,
+        }
+    }
+
+    pub fn tray_snapshot(&self) -> TraySnapshot {
+        TraySnapshot {
+            locked: self.status == Status::Locked,
+            device_name: self.selected_device_info().map(|d| d.name.clone()),
+            shortcut_label: self.shortcut_label(),
+            can_lock: self.selected_device.is_some(),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -34,9 +85,22 @@ pub enum Status {
     Locked,
 }
 
+#[derive(Debug, Clone)]
+enum WorkerEvent {
+    UnlockedByHotkey,
+    UnlockedByTimer,
+    UnlockedByUser,
+    LockError(String),
+}
+
 struct KeyLockApp {
     state: Arc<Mutex<AppState>>,
     unlock_tx: Option<Sender<()>>,
+    worker_event_rx: Receiver<WorkerEvent>,
+    worker_event_tx: Sender<WorkerEvent>,
+    tray_handle: Option<ksni::blocking::Handle<notify_tray::LockerTray>>,
+    tray_cmd_rx: Receiver<TrayCommand>,
+    last_tray_snapshot: TraySnapshot,
     app_icon: egui::TextureHandle,
     copied_at: Option<Instant>,
 }
@@ -46,21 +110,35 @@ impl KeyLockApp {
         ui::configure_style(&cc.egui_ctx);
 
         let app_icon = load_icon_texture(&cc.egui_ctx);
-
+        let cfg = AppConfig::load();
         let initial_devices = scan_devices();
+
         let mut initial_state = AppState {
             status: Status::Idle,
-            unlock_key_code: 16, // KEY_Q
-            unlock_key_name: "Q".to_string(),
+            unlock_modifier: cfg.unlock_modifier,
+            unlock_key: cfg.unlock_key,
+            all_devices: Vec::new(),
             devices: Vec::new(),
             selected_device: None,
+            preferred_device_name: cfg.selected_device_name,
+            preferred_device_path: cfg.selected_device_path,
+            hide_virtual_duplicates: cfg.hide_virtual_duplicates,
+            auto_unlock_secs: cfg.auto_unlock_secs,
+            unlock_deadline: None,
+            notifications_enabled: cfg.notifications_enabled,
             error_msg: None,
             locked_since: None,
             blocked_key_count: 0,
         };
         sync_selected_device(&mut initial_state, initial_devices);
 
+        let last_tray_snapshot = initial_state.tray_snapshot();
         let state = Arc::new(Mutex::new(initial_state));
+
+        let (worker_event_tx, worker_event_rx) = unbounded();
+        let (tray_cmd_tx, tray_cmd_rx) = unbounded();
+        let tray_handle = spawn_tray(last_tray_snapshot.clone(), tray_cmd_tx, cc.egui_ctx.clone());
+
         let thread_state = Arc::clone(&state);
         let thread_ctx = cc.egui_ctx.clone();
 
@@ -81,38 +159,162 @@ impl KeyLockApp {
         Self {
             state,
             unlock_tx: None,
+            worker_event_rx,
+            worker_event_tx,
+            tray_handle,
+            tray_cmd_rx,
+            last_tray_snapshot,
             app_icon,
             copied_at: None,
         }
     }
+
+    fn start_lock(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let (modifier, key, auto_unlock_secs, device_name, notifications_enabled, shortcut) = {
+            let mut state = self.state.lock().unwrap();
+            if state.status == Status::Locked {
+                return;
+            }
+            let now = Instant::now();
+            state.status = Status::Locked;
+            state.error_msg = None;
+            state.locked_since = Some(now);
+            state.unlock_deadline = state
+                .auto_unlock_secs
+                .map(|secs| now + Duration::from_secs(secs));
+            state.blocked_key_count = 0;
+
+            let name = state
+                .selected_device_info()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "Keyboard".to_string());
+            (
+                state.unlock_modifier,
+                state.unlock_key,
+                state.auto_unlock_secs,
+                name,
+                state.notifications_enabled,
+                state.shortcut_label(),
+            )
+        };
+
+        let (tx, rx) = unbounded::<()>();
+        self.unlock_tx = Some(tx);
+
+        let thread_state = Arc::clone(&self.state);
+        let thread_ctx = ctx.clone();
+        let event_tx = self.worker_event_tx.clone();
+        let deadline = auto_unlock_secs.map(|s| Instant::now() + Duration::from_secs(s));
+
+        thread::spawn(move || {
+            lock_worker(
+                path,
+                rx,
+                thread_state,
+                thread_ctx,
+                event_tx,
+                modifier,
+                key,
+                deadline,
+            );
+        });
+
+        let body = if let Some(secs) = auto_unlock_secs {
+            format!(
+                "{device_name} locked · Press {shortcut} to unlock (auto-unlocks in {})",
+                ui::format_elapsed(secs)
+            )
+        } else {
+            format!("{device_name} locked · Press {shortcut} to unlock")
+        };
+        send_notification(notifications_enabled, "Keyboard Locked", &body);
+        self.sync_tray();
+    }
+
+    fn request_unlock(&self) {
+        if let Some(tx) = &self.unlock_tx {
+            let _ = tx.send(());
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        let snapshot = self.state.lock().unwrap().tray_snapshot();
+        if snapshot != self.last_tray_snapshot {
+            self.last_tray_snapshot = snapshot.clone();
+            update_tray(&self.tray_handle, snapshot);
+        }
+    }
+
+    fn save_config(&self) {
+        let cfg = self.state.lock().unwrap().to_config();
+        cfg.save();
+    }
 }
 
-pub fn sync_selected_device(state: &mut AppState, devices: Vec<InputDevice>) -> bool {
-    let devices_changed = state.devices != devices;
-    state.devices = devices;
+pub fn sync_selected_device(state: &mut AppState, all_devices: Vec<InputDevice>) -> bool {
+    let visible = filter_visible_devices(&all_devices, state.hide_virtual_duplicates);
+    let list_changed = state.all_devices != all_devices || state.devices != visible;
+    state.all_devices = all_devices;
+    state.devices = visible;
 
     let prev_selected = state.selected_device.clone();
+
+    // While locked, keep the currently grabbed device selected even if list filters change.
+    if state.status == Status::Locked && state.selected_device.is_some() {
+        return list_changed;
+    }
+
     let still_present = state
         .selected_device
         .as_ref()
         .is_some_and(|sel| state.devices.iter().any(|d| &d.path == sel));
 
     if !still_present {
-        state.selected_device = state.devices.first().map(|d| d.path.clone());
+        // Try saved path, then saved name, then first visible device.
+        let by_path = state.preferred_device_path.as_ref().and_then(|pref_path| {
+            state
+                .devices
+                .iter()
+                .find(|d| &d.path == pref_path)
+                .map(|d| d.path.clone())
+        });
+        let by_name = by_path.or_else(|| {
+            state.preferred_device_name.as_ref().and_then(|pref_name| {
+                state
+                    .devices
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(pref_name))
+                    .map(|d| d.path.clone())
+            })
+        });
+        state.selected_device = by_name.or_else(|| state.devices.first().map(|d| d.path.clone()));
     }
 
-    devices_changed || prev_selected != state.selected_device
+    list_changed || prev_selected != state.selected_device
 }
 
-fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx: egui::Context) {
+#[allow(clippy::too_many_arguments)]
+fn lock_worker(
+    path: PathBuf,
+    rx: Receiver<()>,
+    state: Arc<Mutex<AppState>>,
+    ctx: egui::Context,
+    event_tx: Sender<WorkerEvent>,
+    modifier: UnlockModifier,
+    target_key: UnlockKey,
+    deadline: Option<Instant>,
+) {
     let mut device = match Device::open(&path) {
         Ok(d) => d,
         Err(e) => {
+            let msg = format!("Failed to open device: {e}");
             let mut s = state.lock().unwrap();
-            s.error_msg = Some(format!("Failed to open device: {e}"));
+            s.error_msg = Some(msg.clone());
             s.status = Status::Idle;
             s.locked_since = None;
+            s.unlock_deadline = None;
             drop(s);
+            let _ = event_tx.send(WorkerEvent::LockError(msg));
             ctx.request_repaint();
             return;
         }
@@ -123,31 +325,44 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx
         device.name().unwrap_or("Unknown")
     );
     if let Err(e) = device.grab() {
-        eprintln!("Failed to grab device: {e}");
+        let msg = format!("Lock failed: {e}");
+        eprintln!("{msg}");
         let mut s = state.lock().unwrap();
-        s.error_msg = Some(format!("Lock failed: {e}"));
+        s.error_msg = Some(msg.clone());
         s.status = Status::Idle;
         s.locked_since = None;
+        s.unlock_deadline = None;
         drop(s);
+        let _ = event_tx.send(WorkerEvent::LockError(msg));
         ctx.request_repaint();
         return;
     }
     println!("Device grabbed successfully");
 
-    // Set non-blocking to allow polling rx and device
     set_nonblocking(device.as_raw_fd());
 
-    let target_code = state.lock().unwrap().unlock_key_code;
-    let mut ctrl_pressed = false;
+    let mut left_ctrl = false;
+    let mut right_ctrl = false;
+    let mut left_shift = false;
+    let mut right_shift = false;
+    let mut left_alt = false;
+    let mut right_alt = false;
 
-    loop {
-        // Check for unlock signal from UI
+    let exit_event = loop {
         if rx.try_recv().is_ok() {
-            break;
+            break WorkerEvent::UnlockedByUser;
         }
 
-        let mut should_unlock = false;
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break WorkerEvent::UnlockedByTimer;
+        }
+
+        let mut unlocked_by_hotkey = false;
         let mut blocked_in_batch: u64 = 0;
+
+        let mut fatal_error: Option<String> = None;
 
         match device.fetch_events() {
             Ok(events) => {
@@ -155,16 +370,29 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx
                     if let evdev::InputEventKind::Key(key) = event.kind() {
                         let is_down = event.value() != 0;
 
-                        if key == Key::KEY_LEFTCTRL || key == Key::KEY_RIGHTCTRL {
-                            ctrl_pressed = is_down;
+                        match key {
+                            Key::KEY_LEFTCTRL => left_ctrl = is_down,
+                            Key::KEY_RIGHTCTRL => right_ctrl = is_down,
+                            Key::KEY_LEFTSHIFT => left_shift = is_down,
+                            Key::KEY_RIGHTSHIFT => right_shift = is_down,
+                            Key::KEY_LEFTALT => left_alt = is_down,
+                            Key::KEY_RIGHTALT => right_alt = is_down,
+                            _ => {}
                         }
 
-                        if key.code() == target_code && is_down && ctrl_pressed {
-                            should_unlock = true;
+                        let ctrl = left_ctrl || right_ctrl;
+                        let shift = left_shift || right_shift;
+                        let alt = left_alt || right_alt;
+
+                        if key.code() == target_key.code
+                            && is_down
+                            && modifier.is_satisfied(ctrl, shift, alt)
+                        {
+                            unlocked_by_hotkey = true;
                             break;
                         }
 
-                        // Count fresh key presses (value == 1), ignoring repeats (2) and releases (0)
+                        // Count fresh key presses (value == 1), ignoring repeats (2) and releases (0).
                         if event.value() == 1 {
                             blocked_in_batch += 1;
                         }
@@ -173,107 +401,44 @@ fn lock_worker(path: PathBuf, rx: Receiver<()>, state: Arc<Mutex<AppState>>, ctx
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
-                eprintln!("Error reading events: {e}");
-                let mut s = state.lock().unwrap();
-                s.error_msg = Some(format!("Device disconnected: {e}"));
-                s.status = Status::Idle;
-                s.locked_since = None;
-                drop(s);
-                ctx.request_repaint();
-                return;
+                fatal_error = Some(format!("Device disconnected: {e}"));
             }
         }
 
-        if blocked_in_batch > 0 && !should_unlock {
-            state.lock().unwrap().blocked_key_count += blocked_in_batch;
-            ctx.request_repaint();
-        }
-
-        if should_unlock {
+        if let Some(msg) = fatal_error {
+            eprintln!("{msg}");
             let _ = device.ungrab();
             let mut s = state.lock().unwrap();
+            s.error_msg = Some(msg.clone());
             s.status = Status::Idle;
             s.locked_since = None;
+            s.unlock_deadline = None;
             drop(s);
+            let _ = event_tx.send(WorkerEvent::LockError(msg));
             ctx.request_repaint();
             return;
         }
 
+        if blocked_in_batch > 0 && !unlocked_by_hotkey {
+            state.lock().unwrap().blocked_key_count += blocked_in_batch;
+            ctx.request_repaint();
+        }
+
+        if unlocked_by_hotkey {
+            break WorkerEvent::UnlockedByHotkey;
+        }
+
         thread::sleep(Duration::from_millis(10));
-    }
+    };
 
     let _ = device.ungrab();
     let mut s = state.lock().unwrap();
     s.status = Status::Idle;
     s.locked_since = None;
+    s.unlock_deadline = None;
     drop(s);
+    let _ = event_tx.send(exit_event);
     ctx.request_repaint();
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DeviceCapabilities<'a> {
-    name: &'a str,
-    has_keyboard_keys: bool,
-    has_mouse_buttons: bool,
-    has_rel_xy: bool,
-}
-
-fn is_keyboard_device(caps: DeviceCapabilities<'_>) -> bool {
-    if !caps.has_keyboard_keys {
-        return false;
-    }
-    if caps.has_mouse_buttons || caps.has_rel_xy {
-        return false;
-    }
-    let lower = caps.name.to_ascii_lowercase();
-    if lower.contains("mouse") && !lower.contains("keyboard") && !lower.contains("kbd") {
-        return false;
-    }
-    true
-}
-
-fn scan_devices() -> Vec<InputDevice> {
-    let mut devices = Vec::new();
-    for (path, dev) in evdev::enumerate() {
-        let name = dev.name().unwrap_or("Unknown Keyboard");
-        let keys = dev.supported_keys();
-        let rel_axes = dev.supported_relative_axes();
-
-        let has_keyboard_keys = keys.is_some_and(|k| {
-            k.contains(Key::KEY_A)
-                && k.contains(Key::KEY_Q)
-                && k.contains(Key::KEY_Z)
-                && k.contains(Key::KEY_ENTER)
-                && k.contains(Key::KEY_SPACE)
-                && k.contains(Key::KEY_LEFTCTRL)
-        });
-        let has_mouse_buttons =
-            keys.is_some_and(|k| k.contains(Key::BTN_LEFT) || k.contains(Key::BTN_RIGHT));
-        let has_rel_xy = rel_axes.is_some_and(|r| {
-            r.contains(RelativeAxisType::REL_X) && r.contains(RelativeAxisType::REL_Y)
-        });
-
-        let caps = DeviceCapabilities {
-            name,
-            has_keyboard_keys,
-            has_mouse_buttons,
-            has_rel_xy,
-        };
-
-        if is_keyboard_device(caps) {
-            devices.push(InputDevice {
-                name: name.to_string(),
-                path,
-            });
-        }
-    }
-    devices.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    devices
 }
 
 fn set_nonblocking(fd: std::os::unix::io::RawFd) {
@@ -285,44 +450,130 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) {
 
 impl eframe::App for KeyLockApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 1. Drain worker events (unlock notifications / errors)
+        let mut tray_dirty = false;
+        while let Ok(evt) = self.worker_event_rx.try_recv() {
+            let (notif_enabled, device_name) = {
+                let s = self.state.lock().unwrap();
+                let name = s
+                    .selected_device_info()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "Keyboard".to_string());
+                (s.notifications_enabled, name)
+            };
+            match evt {
+                WorkerEvent::UnlockedByHotkey => {
+                    send_notification(
+                        notif_enabled,
+                        "Keyboard Unlocked",
+                        &format!("{device_name} unlocked via shortcut"),
+                    );
+                }
+                WorkerEvent::UnlockedByTimer => {
+                    send_notification(
+                        notif_enabled,
+                        "Keyboard Unlocked",
+                        &format!("{device_name} auto-unlock timer finished"),
+                    );
+                }
+                WorkerEvent::UnlockedByUser => {
+                    send_notification(
+                        notif_enabled,
+                        "Keyboard Unlocked",
+                        &format!("{device_name} unlocked"),
+                    );
+                }
+                WorkerEvent::LockError(msg) => {
+                    send_notification(notif_enabled, "Keyboard Locker Error", &msg);
+                }
+            }
+            tray_dirty = true;
+        }
+
+        // 2. Drain system tray commands
+        while let Ok(cmd) = self.tray_cmd_rx.try_recv() {
+            match cmd {
+                TrayCommand::ToggleLock => {
+                    let (is_idle, selected) = {
+                        let s = self.state.lock().unwrap();
+                        (s.status == Status::Idle, s.selected_device.clone())
+                    };
+                    if is_idle {
+                        if let Some(path) = selected {
+                            self.start_lock(path, ctx);
+                        }
+                    } else {
+                        self.request_unlock();
+                    }
+                }
+                TrayCommand::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Quit => {
+                    if self.unlock_tx.is_some() {
+                        self.request_unlock();
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    if let Some(handle) = self.tray_handle.take() {
+                        handle.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // 3. Render UI
         let action = {
             let mut state = self.state.lock().unwrap();
 
-            // Clean up unlock channel if worker finished on its own
             if state.status == Status::Idle && self.unlock_tx.is_some() {
                 self.unlock_tx = None;
+                tray_dirty = true;
             }
 
             ui::render_ui(ctx, &mut state, &self.app_icon, self.copied_at)
         };
 
+        // 4. Handle UI actions
         if let Some(action) = action {
             match action {
                 ui::UiAction::RefreshDevices => {
                     let devices = scan_devices();
                     let mut state = self.state.lock().unwrap();
                     sync_selected_device(&mut state, devices);
+                    tray_dirty = true;
                 }
-                ui::UiAction::Lock(path) => {
+                ui::UiAction::ToggleVirtualDuplicates => {
                     {
                         let mut state = self.state.lock().unwrap();
-                        state.status = Status::Locked;
-                        state.error_msg = None;
-                        state.locked_since = Some(Instant::now());
-                        state.blocked_key_count = 0;
+                        state.hide_virtual_duplicates = !state.hide_virtual_duplicates;
+                        let all = state.all_devices.clone();
+                        sync_selected_device(&mut state, all);
                     }
-
-                    let (tx, rx) = unbounded::<()>();
-                    self.unlock_tx = Some(tx);
-
-                    let thread_state = Arc::clone(&self.state);
-                    let thread_ctx = ctx.clone();
-                    thread::spawn(move || lock_worker(path, rx, thread_state, thread_ctx));
+                    self.save_config();
+                    tray_dirty = true;
+                }
+                ui::UiAction::PreferenceChanged => {
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        let selected = state
+                            .selected_device_info()
+                            .map(|info| (info.name.clone(), info.path.clone()));
+                        if let Some((name, path)) = selected {
+                            state.preferred_device_name = Some(name);
+                            state.preferred_device_path = Some(path);
+                        }
+                    }
+                    self.save_config();
+                    tray_dirty = true;
+                }
+                ui::UiAction::Lock(path) => {
+                    self.start_lock(path, ctx);
                 }
                 ui::UiAction::Unlock => {
-                    if let Some(tx) = &self.unlock_tx {
-                        let _ = tx.send(());
-                    }
+                    self.request_unlock();
                 }
                 ui::UiAction::CopiedCommand => {
                     self.copied_at = Some(Instant::now());
@@ -330,8 +581,13 @@ impl eframe::App for KeyLockApp {
             }
         }
 
-        // Only repaint periodically when locked (live timer / pulsing badge)
-        // or while the "Copied!" feedback toast is visible.
+        if tray_dirty {
+            self.sync_tray();
+        } else {
+            // Also keep tray synchronized if background scanner changed device list.
+            self.sync_tray();
+        }
+
         let is_locked = self.state.lock().unwrap().status == Status::Locked;
         let show_copied_toast = self
             .copied_at
@@ -342,76 +598,16 @@ impl eframe::App for KeyLockApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
-}
 
-pub fn get_code_from_char(c: char) -> u16 {
-    match c.to_ascii_uppercase() {
-        'Q' => 16,
-        'W' => 17,
-        'E' => 18,
-        'R' => 19,
-        'T' => 20,
-        'Y' => 21,
-        'U' => 22,
-        'I' => 23,
-        'O' => 24,
-        'P' => 25,
-        'A' => 30,
-        'S' => 31,
-        'D' => 32,
-        'F' => 33,
-        'G' => 34,
-        'H' => 35,
-        'J' => 36,
-        'K' => 37,
-        'L' => 38,
-        'Z' => 44,
-        'X' => 45,
-        'C' => 46,
-        'V' => 47,
-        'B' => 48,
-        'N' => 49,
-        'M' => 50,
-        _ => 16,
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.unlock_tx.is_some() {
+            self.request_unlock();
+            thread::sleep(Duration::from_millis(60));
+        }
+        if let Some(handle) = self.tray_handle.take() {
+            handle.shutdown();
+        }
     }
-}
-
-pub fn get_char_from_code(code: u16) -> char {
-    match code {
-        16 => 'Q',
-        17 => 'W',
-        18 => 'E',
-        19 => 'R',
-        20 => 'T',
-        21 => 'Y',
-        22 => 'U',
-        23 => 'I',
-        24 => 'O',
-        25 => 'P',
-        30 => 'A',
-        31 => 'S',
-        32 => 'D',
-        33 => 'F',
-        34 => 'G',
-        35 => 'H',
-        36 => 'J',
-        37 => 'K',
-        38 => 'L',
-        44 => 'Z',
-        45 => 'X',
-        46 => 'C',
-        47 => 'V',
-        48 => 'B',
-        49 => 'N',
-        50 => 'M',
-        _ => 'Q',
-    }
-}
-
-pub fn normalize_unlock_key(input: &str) -> Option<(String, u16)> {
-    let ch = input.chars().find(|c| c.is_ascii_alphabetic())?;
-    let upper = ch.to_ascii_uppercase();
-    Some((upper.to_string(), get_code_from_char(upper)))
 }
 
 fn crop_and_fit_icon(img: &image::RgbaImage, target_size: u32) -> (Vec<u8>, u32, u32) {
@@ -496,8 +692,8 @@ fn load_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([440.0, 440.0])
-            .with_min_inner_size([380.0, 390.0])
+            .with_inner_size([460.0, 520.0])
+            .with_min_inner_size([400.0, 440.0])
             .with_resizable(true)
             .with_icon(load_icon()),
         ..Default::default()
@@ -512,40 +708,26 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use devices::DeviceConnection;
 
     fn sample_state() -> AppState {
         AppState {
             status: Status::Idle,
-            unlock_key_code: 16,
-            unlock_key_name: "Q".to_string(),
+            unlock_modifier: UnlockModifier::Ctrl,
+            unlock_key: keys::DEFAULT_KEY,
+            all_devices: Vec::new(),
             devices: Vec::new(),
             selected_device: None,
+            preferred_device_name: None,
+            preferred_device_path: None,
+            hide_virtual_duplicates: true,
+            auto_unlock_secs: None,
+            unlock_deadline: None,
+            notifications_enabled: true,
             error_msg: None,
             locked_since: None,
             blocked_key_count: 0,
         }
-    }
-
-    #[test]
-    fn test_key_code_roundtrip() {
-        let mut seen_codes = HashSet::new();
-        for ch in 'A'..='Z' {
-            let code = get_code_from_char(ch);
-            assert!(seen_codes.insert(code), "duplicate code for {ch}");
-            assert_eq!(get_char_from_code(code), ch);
-            assert_eq!(get_code_from_char(ch.to_ascii_lowercase()), code);
-        }
-        assert_eq!(get_code_from_char('!'), 16);
-        assert_eq!(get_char_from_code(999), 'Q');
-    }
-
-    #[test]
-    fn test_normalize_unlock_key() {
-        assert_eq!(normalize_unlock_key("x"), Some(("X".to_string(), 45)));
-        assert_eq!(normalize_unlock_key("q"), Some(("Q".to_string(), 16)));
-        assert_eq!(normalize_unlock_key("1"), None);
-        assert_eq!(normalize_unlock_key(""), None);
     }
 
     #[test]
@@ -557,29 +739,38 @@ mod tests {
     }
 
     #[test]
-    fn test_sync_selected_device() {
+    fn test_sync_selected_device_preferences_and_virtual_filter() {
         let mut state = sample_state();
+        state.preferred_device_name = Some("Beta Keyboard".to_string());
+
         let dev1 = InputDevice {
             name: "Alpha Keyboard".to_string(),
             path: PathBuf::from("/dev/input/event1"),
+            connection: DeviceConnection::Usb,
         };
         let dev2 = InputDevice {
             name: "Beta Keyboard".to_string(),
             path: PathBuf::from("/dev/input/event2"),
+            connection: DeviceConnection::Internal,
+        };
+        let dev2_virtual = InputDevice {
+            name: "Beta Keyboard".to_string(),
+            path: PathBuf::from("/dev/input/event264"),
+            connection: DeviceConnection::Virtual,
         };
 
-        // Auto-selects first device
+        // Selects preferred device by name and hides virtual duplicate
         assert!(sync_selected_device(
             &mut state,
-            vec![dev1.clone(), dev2.clone()]
+            vec![dev1.clone(), dev2.clone(), dev2_virtual.clone()]
         ));
-        assert_eq!(state.selected_device, Some(dev1.path.clone()));
+        assert_eq!(state.selected_device, Some(dev2.path.clone()));
+        assert_eq!(state.devices.len(), 2);
 
-        // Preserves existing selection when still connected
-        state.selected_device = Some(dev2.path.clone());
+        // Preserves existing selection when list is unchanged
         assert!(!sync_selected_device(
             &mut state,
-            vec![dev1.clone(), dev2.clone()]
+            vec![dev1.clone(), dev2.clone(), dev2_virtual]
         ));
         assert_eq!(state.selected_device, Some(dev2.path.clone()));
 
@@ -617,56 +808,5 @@ mod tests {
             }
         }
         assert!(max_x - min_x + 1 >= 50);
-    }
-
-    #[test]
-    fn test_is_keyboard_device() {
-        // Standard laptop keyboard
-        assert!(is_keyboard_device(DeviceCapabilities {
-            name: "AT Translated Set 2 keyboard",
-            has_keyboard_keys: true,
-            has_mouse_buttons: false,
-            has_rel_xy: false,
-        }));
-
-        // Keyboard with media/scroll dial (no REL_X/REL_Y)
-        assert!(is_keyboard_device(DeviceCapabilities {
-            name: "DELL Technologies Keyboard",
-            has_keyboard_keys: true,
-            has_mouse_buttons: false,
-            has_rel_xy: false,
-        }));
-
-        // Gaming mouse exposing macro keys
-        assert!(!is_keyboard_device(DeviceCapabilities {
-            name: "Logitech X2 SUPERSTRIKE",
-            has_keyboard_keys: true,
-            has_mouse_buttons: true,
-            has_rel_xy: true,
-        }));
-
-        // Gaming mouse secondary macro node without pointer bits
-        assert!(!is_keyboard_device(DeviceCapabilities {
-            name: "Gaming Mouse",
-            has_keyboard_keys: true,
-            has_mouse_buttons: false,
-            has_rel_xy: false,
-        }));
-
-        // Combo dongle keyboard node without pointer bits
-        assert!(is_keyboard_device(DeviceCapabilities {
-            name: "2.4G Keyboard Mouse",
-            has_keyboard_keys: true,
-            has_mouse_buttons: false,
-            has_rel_xy: false,
-        }));
-
-        // Touchpad / non-keyboard device
-        assert!(!is_keyboard_device(DeviceCapabilities {
-            name: "Synaptics TM3394-001",
-            has_keyboard_keys: false,
-            has_mouse_buttons: true,
-            has_rel_xy: false,
-        }));
     }
 }
